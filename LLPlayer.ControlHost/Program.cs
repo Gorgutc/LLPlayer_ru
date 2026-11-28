@@ -11,6 +11,7 @@ namespace LLPlayer.ControlHost;
 internal static class Program
 {
     private const int RestartRequested = 77;
+    private const string BrokerWorkerStateDirectory = "BrokerWorkerState";
 
     public static async Task<int> Main(string[] args)
     {
@@ -20,7 +21,7 @@ internal static class Program
             if (args.FirstOrDefault() == "--detach")
                 return Detach(configDir, stateDir);
             var result = await ServeAsync(configDir, stateDir, brokerWorker);
-            return result == RestartRequested ? Detach(configDir, stateDir, brokerWorker) : result;
+            return result == RestartRequested && !brokerWorker ? Detach(configDir, stateDir) : result;
         }
         catch (ControlException exception)
         {
@@ -64,16 +65,26 @@ internal static class Program
         if (brokerWorker)
         {
             var (defaultConfig, defaultState) = ControlPaths.DefaultAppDirectories();
+            var workerStateDir = Path.Combine(stateDir, BrokerWorkerStateDirectory);
             if (!configProvided || !stateProvided || ControlPaths.SameDirectory(configDir, defaultConfig) ||
                 ControlPaths.SameDirectory(stateDir, defaultState) || ControlPaths.SameDirectory(configDir, defaultState) ||
                 ControlPaths.SameDirectory(stateDir, defaultConfig) || ControlPaths.SameDirectory(configDir, stateDir) ||
-                !ControlPaths.IsPhysicalPath(configDir) || !ControlPaths.IsPhysicalPath(stateDir))
+                IsWithinDirectory(configDir, workerStateDir) || ControlPaths.SameDirectory(workerStateDir, defaultConfig) ||
+                ControlPaths.SameDirectory(workerStateDir, defaultState) || !ControlPaths.IsPhysicalPath(configDir) ||
+                !ControlPaths.IsPhysicalPath(stateDir) || !ControlPaths.IsPhysicalPath(workerStateDir, allowMissingLeaf: true))
                 throw new ArgumentException("The broker worker requires separate explicit physical configuration and state directories.");
         }
         return (configDir, stateDir, brokerWorker);
     }
 
-    private static int Detach(string configDir, string stateDir, bool brokerWorker = false)
+    private static bool IsWithinDirectory(string path, string directory)
+    {
+        var relative = Path.GetRelativePath(directory, path);
+        return !Path.IsPathRooted(relative) && relative != ".." &&
+            !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+    }
+
+    private static int Detach(string configDir, string stateDir)
     {
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Apphost path is unavailable.");
         var setsid = !OperatingSystem.IsWindows() && File.Exists("/usr/bin/setsid");
@@ -93,7 +104,7 @@ internal static class Program
         }
         if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
             psi.ArgumentList.Add(typeof(Program).Assembly.Location);
-        psi.ArgumentList.Add(brokerWorker ? "--broker-serve" : "--serve");
+        psi.ArgumentList.Add("--serve");
         psi.ArgumentList.Add("--config-dir");
         psi.ArgumentList.Add(configDir);
         psi.ArgumentList.Add("--state-dir");
@@ -111,9 +122,7 @@ internal static class Program
     {
         if (brokerWorker)
         {
-            stateDir = Path.Combine(stateDir, "BrokerWorkerState");
-            if (!ControlPaths.IsPhysicalPath(stateDir, allowMissingLeaf: true))
-                throw new ArgumentException("The broker worker state must be a physical directory.");
+            stateDir = Path.Combine(stateDir, BrokerWorkerStateDirectory);
             Directory.CreateDirectory(stateDir);
         }
         using var ownership = ControlHostDiscovery.TryAcquire(brokerWorker ? Path.Combine(stateDir, "BrokerControl") : null);
@@ -167,7 +176,7 @@ internal static class Program
         });
         await using var app = builder.Build();
         var restart = false;
-        ControlHostRoutes.Map(app, catalog, jobs, broker, instanceId, stateDir, token, () => restart = true);
+        ControlHostRoutes.Map(app, catalog, jobs, broker, instanceId, stateDir, token, brokerWorker ? null : () => restart = true);
         await app.StartAsync();
         var address = app.Services.GetRequiredService<IServer>().Features
             .Get<IServerAddressesFeature>()!.Addresses.Single();
