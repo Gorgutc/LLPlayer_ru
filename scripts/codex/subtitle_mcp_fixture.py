@@ -92,6 +92,9 @@ def verify(executable, fixture, version, parent):
             fixture.check("detectAsrOmissions" in input_schema["properties"] and
                           "detectAsrOmissions" not in input_schema.get("required", []),
                           "Omission detection must be optional for a recognition invocation")
+            fixture.check("asrOmissionMode" in input_schema["properties"] and
+                          "asrOmissionMode" not in input_schema.get("required", []),
+                          "Selecting a targeted or disabled omission mode must be optional")
 
         def reject(name, arguments, code):
             reply = client.send("tools/call", {"name": name, "arguments": arguments})
@@ -193,6 +196,26 @@ def verify_with_host(api, source, executable, environment, run_companion, stdio_
                 check(scoped_summary["status"] == "disabled" and scoped_summary["applied"] is False
                       and scoped_summary["totalCount"] == 0 and not candidate_page["candidates"],
                       "The explicit OFF recognition performed or exposed omission detection")
+        for mode in ("targeted", "off", "full"):
+            launched = invoke(client, "recognition_start", dict(input_args, asrOmissionMode=mode), writable=True)
+            scoped_id = queue_job(launched, check)
+            summary_by_mode = wait_for_job(api, scoped_id, "awaitingTranslation")["value"]["omissionDetection"]
+            findings_by_mode = invoke(client, "recognition_omissions_read", {"jobId": scoped_id})["value"]
+            check(summary_by_mode["mode"] == mode and summary_by_mode["enabled"] is (mode != "off")
+                  and findings_by_mode["omissionDetection"] == summary_by_mode,
+                  f"{mode}: the applied per-job omission mode was lost")
+            if mode == "targeted":
+                check(summary_by_mode["status"] == "analyzed" and summary_by_mode["applied"] is True
+                      and summary_by_mode["totalCount"] == 0 and not findings_by_mode["candidates"],
+                      "Targeted mode did not finish VAD analysis with zero repeat candidates")
+            elif mode == "off":
+                check(summary_by_mode["status"] == "disabled" and not findings_by_mode["candidates"],
+                      "Explicit off must skip omission evidence")
+        for invalid in ({"asrOmissionMode": "unexpected"},
+                        {"asrOmissionMode": "targeted", "detectAsrOmissions": False}):
+            launched = invoke(client, "recognition_start", dict(input_args, **invalid), writable=True)
+            denied = wait_for_job(api, queue_job(launched, check), "failed")
+            check(denied["error"]["code"] == "invalid_arguments", "An invalid omission mode was accepted")
         check(api.operation("settings.read", {"family": "recognition"})["value"] == before,
               "Job-scoped omission modes changed the common recognition settings")
 

@@ -80,7 +80,7 @@ internal sealed partial class ControlHostOperations(ControlOperationCatalog cata
         Read<ProbeRequest, ProbeResult>("media.probe", "media", "List streams and revision of a local finite media source.",
             (_, args, ct) => ProbeAsync(args, ct));
         Job<RecognitionRequest>("recognition.start", "recognition",
-            "Recognize a selected audio stream. Omission suggestions are enabled unless detectAsrOmissions is false.",
+            "Recognize a selected audio stream. Set asrOmissionMode to full, targeted, or off for this job.",
             RecognizeAsync);
         Read<ControlOmissionRead, ControlOmissionPage>("recognition.omissions.read", "recognition",
             "Read timed omission suggestions separately from the retained original cue document.",
@@ -112,7 +112,7 @@ internal sealed partial class ControlHostOperations(ControlOperationCatalog cata
         Job<ExportRequest>("export.subtitles", "export", "Write an existing subtitle document atomically.",
             ExportAsync);
         Job<PipelineRequest>("workflow.create_subtitles", "recognition",
-            "Recognize, translate and export each listed media file. Omission suggestions are kept separate.",
+            "Recognize, translate and export each listed media file. Set asrOmissionMode to full, targeted, or off for this job.",
             RunPipelineAsync);
 
         Read<ModelListRequest, IReadOnlyList<ModelEntry>>("models.list", "models", "List models and installation status.",
@@ -160,6 +160,7 @@ internal sealed partial class ControlHostOperations(ControlOperationCatalog cata
 
     private async Task<ControlJobOutcome> RecognizeAsync(ControlJobContext context, RecognitionRequest args, CancellationToken ct)
     {
+        var (detectOmissions, targetedOmissions) = ResolveAsrOmissionMode(args.AsrOmissionMode, args.DetectAsrOmissions);
         var path = Absolute(args.MediaPath);
         context.Report("checking_input");
         context.VerifyIdentity(ControlJobContext.RecognitionSourcePathIdentity, PhysicalSourcePath(path, args.RequirePhysicalSource));
@@ -208,11 +209,11 @@ internal sealed partial class ControlHostOperations(ControlOperationCatalog cata
                 new InlineProgress<BatchAsrProgress>(ReportAsr), ct,
                 waiting => context.Report(waiting ? "waiting_for_gpu" : "recognizing", status: waiting
                     ? ControlJobStatus.WaitingForResource : ControlJobStatus.Running), saved.Config, sourceLanguage,
-                detectAsrOmissions: args.DetectAsrOmissions ?? true);
+                detectAsrOmissions: detectOmissions, targetedAsrOmissions: targetedOmissions);
             await context.VerifyInputAsync(CheckedSourcePath(path, args.RequirePhysicalSource), ct);
             context.VerifyIdentity(ControlJobContext.RecognitionSourcePathIdentity, PhysicalSourcePath(path, args.RequirePhysicalSource));
             var document = ControlCueDocument.Capture(context.JobId, sourceStamp, result.SourceLanguage.ISO6391, result.Subtitles);
-            var omissions = ControlRecognitionOmissions.Capture(result.OmissionReport, args.DetectAsrOmissions ?? true);
+            var omissions = ControlRecognitionOmissions.Capture(result.OmissionReport, detectOmissions, args.AsrOmissionMode);
             return args.ExternalTargetLanguage is { } target
                 ? ControlTranslationOperations.AwaitHarnessTranslation(context, document, target, omissions: omissions)
                 : ControlTranslationOperations.SaveDocument(context, document, omissions);
@@ -221,6 +222,22 @@ internal sealed partial class ControlHostOperations(ControlOperationCatalog cata
         {
             recognition.TryRemove(context.JobId, out _);
         }
+    }
+
+    private static (bool Enabled, bool Targeted) ResolveAsrOmissionMode(string? mode, bool? detectAsrOmissions)
+    {
+        if (mode is null)
+            return (detectAsrOmissions ?? true, false);
+
+        bool enabled = mode switch
+        {
+            "full" or "targeted" => true,
+            "off" => false,
+            _ => throw new ControlJobException("invalid_arguments", "asrOmissionMode must be full, targeted, or off.")
+        };
+        if (detectAsrOmissions is { } requested && requested != enabled)
+            throw new ControlJobException("invalid_arguments", "asrOmissionMode conflicts with detectAsrOmissions.");
+        return (enabled, mode == "targeted");
     }
 
     private async Task<ControlOmissionPage> ReadRecognitionOmissionsAsync(ControlScope scope, ControlOmissionRead args,
@@ -401,7 +418,8 @@ internal sealed partial class ControlHostOperations(ControlOperationCatalog cata
         SubASREngineType? Engine = null, long StartTicks = 0, int? Slot = null, string? ExternalTargetLanguage = null,
         string? SourceRevision = null, string? SourceLanguage = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool RequirePhysicalSource = false,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? DetectAsrOmissions = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? DetectAsrOmissions = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AsrOmissionMode = null);
     internal sealed record JobIdRequest(Guid JobId);
     internal sealed record ProviderTranslationRequest(Guid JobId, string Revision, TargetLanguage TargetLanguage,
         string? SourceLanguage = null, int Start = 0, int? Count = null);

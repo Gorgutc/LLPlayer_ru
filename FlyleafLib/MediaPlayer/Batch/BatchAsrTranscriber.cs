@@ -15,6 +15,7 @@ public sealed class BatchAsrTranscriber : IBatchAsrTranscriber
     private readonly bool _forRecognition;
     private readonly bool _strictExplicitStream;
     private readonly bool _detectAsrOmissions;
+    private readonly bool _targetedAsrOmissions;
     private readonly HtDemucsSpeechSeparator? _speechSeparator;
 
     /// <param name="preferCpu">Optional per-chunk device policy for faster-whisper: when it returns true the
@@ -38,7 +39,8 @@ public sealed class BatchAsrTranscriber : IBatchAsrTranscriber
         bool forRecognition = false,
         bool strictExplicitStream = false,
         HtDemucsSpeechSeparator? speechSeparator = null,
-        bool detectAsrOmissions = false)
+        bool detectAsrOmissions = false,
+        bool targetedAsrOmissions = false)
     {
         _batchConfig = forRecognition
             ? BatchSubtitleConfigSnapshot.CreateForRecognition(sourceConfig)
@@ -50,6 +52,7 @@ public sealed class BatchAsrTranscriber : IBatchAsrTranscriber
         _forRecognition = forRecognition;
         _strictExplicitStream = strictExplicitStream;
         _detectAsrOmissions = detectAsrOmissions;
+        _targetedAsrOmissions = targetedAsrOmissions;
         _speechSeparator = _batchConfig.Subtitles.ASRSpeechSeparation ? speechSeparator : null;
         ValidateAsrConfig(_batchConfig);
     }
@@ -128,7 +131,7 @@ public sealed class BatchAsrTranscriber : IBatchAsrTranscriber
         bool interactive = slot.HasValue;
         using AudioReader reader = new(batchConfig, slot.GetValueOrDefault(), _preferCpu,
             enableVadSnapping: interactive && batchConfig.Subtitles.VadCueSnapping, confirmProcessExit: _confirmProcessExit,
-            detectAsrOmissions: _detectAsrOmissions)
+            detectAsrOmissions: _detectAsrOmissions, targetedAsrOmissions: _targetedAsrOmissions)
         {
             // An already separated Whisper input has no independent original view at this sample clock.
             SeparatePhantomEvidence = separated is null && _speechSeparator is { } evidenceSeparator

@@ -20,4 +20,5 @@ public sealed record AsrOmissionReport(bool Enabled, AsrOmissionStatus Status,
             AsrOmissionStatus.Unsupported, Array.Empty<AsrOmissionCandidate>());
 }
 
-internal sealed record AsrOmissionEvidence(AsrOmissionStatus Status, AsrOmissionChunk? Chunk = null);
+internal sealed record AsrOmissionEvidence(AsrOmissionStatus Status, AsrOmissionChunk? Chunk = null,
+    IReadOnlyList<AsrOmissionCandidate>? TargetedCandidates = null);

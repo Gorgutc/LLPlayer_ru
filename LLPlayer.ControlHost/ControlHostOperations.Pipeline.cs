@@ -16,6 +16,7 @@ internal sealed partial class ControlHostOperations
     private async Task<ControlJobOutcome> RunPipelineAsync(ControlJobContext context, PipelineRequest request,
         CancellationToken ct)
     {
+        var (detectOmissions, targetedOmissions) = ResolveAsrOmissionMode(request.AsrOmissionMode, request.DetectAsrOmissions);
         if (request.Files.Count is < 1 or > 64 || request.Files.Any(file => file is null || file.StreamIndex is < 0))
             throw new ControlJobException("invalid_arguments", "Supply between 1 and 64 media files with valid stream indices.");
         var files = request.Files.Select((file, index) =>
@@ -67,12 +68,12 @@ internal sealed partial class ControlHostOperations
                     TimeSpan.Zero, null, default, null, ct,
                     waiting => context.Report(waiting ? "waiting_for_gpu" : "recognizing",
                         status: waiting ? ControlJobStatus.WaitingForResource : ControlJobStatus.Running), saved.Config,
-                    detectAsrOmissions: request.DetectAsrOmissions ?? true);
+                    detectAsrOmissions: detectOmissions, targetedAsrOmissions: targetedOmissions);
                 await context.VerifyInputAsync(CheckedSourcePath(file.MediaPath, file.RequirePhysicalSource),
                     ct, identityKey: file.FileIdentity);
                 var original = ControlCueDocument.Capture(Guid.NewGuid(), $"{file.MediaPath}|{file.StreamIndex}|{saved.RecognitionIdentity}",
                     result.SourceLanguage.ISO6391, result.Subtitles);
-                var omissions = ControlRecognitionOmissions.Capture(result.OmissionReport, request.DetectAsrOmissions ?? true);
+                var omissions = ControlRecognitionOmissions.Capture(result.OmissionReport, detectOmissions, request.AsrOmissionMode);
                 checkpoint = checkpoint with
                 {
                     Original = original,
@@ -196,7 +197,8 @@ internal sealed partial class ControlHostOperations
     internal sealed record PipelineRequest(IReadOnlyList<PipelineFile> Files, TargetLanguage TargetLanguage,
         SubtitleExportFormat Format = SubtitleExportFormat.Srt, SubASREngineType? Engine = null,
         string? SourceLanguage = null, bool Overwrite = false, bool Utf8Bom = true, bool SpeakerLabels = false,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? DetectAsrOmissions = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? DetectAsrOmissions = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AsrOmissionMode = null);
     private sealed record PipelineCheckpoint(int Next, ControlCueDocument? Original, ControlCueDocument? Translated,
         IReadOnlyList<PipelineOutput> Outputs,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

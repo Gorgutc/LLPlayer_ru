@@ -4,7 +4,8 @@ namespace LLPlayer.ControlApi;
 
 public sealed record ControlOmissionRead(Guid JobId, int Offset = 0, int Limit = 64, int? FileIndex = null);
 
-public sealed record ControlOmissionSummary(bool Enabled, string Status, int TotalCount)
+public sealed record ControlOmissionSummary(bool Enabled, string Status, int TotalCount,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Mode = null)
 {
     public bool Applied => Enabled && Available == true;
 

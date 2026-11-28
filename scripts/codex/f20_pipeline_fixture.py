@@ -123,7 +123,7 @@ def verify_provider(api, media, fixture, revision, requests, wait_for_job, check
         "sourceLanguage": "en",
         "format": "srt",
         "utf8Bom": False,
-        "detectAsrOmissions": False,
+        "asrOmissionMode": "off",
     }
     request_id = str(uuid4())
     response = api.operation("workflow.create_subtitles", arguments, request_id=request_id)
@@ -134,13 +134,14 @@ def verify_provider(api, media, fixture, revision, requests, wait_for_job, check
           "The provider workflow returned the wrong durable receipt")
     omissions = api.operation("recognition.omissions.read", {"jobId": job_id, "fileIndex": 0})["value"]
     summary = receipt["omissionDetection"]
-    check(summary["enabled"] is False and summary["status"] == "disabled" and summary["applied"] is False
+    check(summary["mode"] == "off" and summary["enabled"] is False and summary["status"] == "disabled"
+          and summary["applied"] is False
           and omissions["omissionDetection"] == summary and not omissions["candidates"],
           "The explicit OFF provider workflow did not retain its per-file omission mode")
     check_srt(output, GERMAN, receipt["sha256"], check)
     replay = api.operation("workflow.create_subtitles", arguments, request_id=request_id)
     check(replay["jobId"] == job_id, "Provider workflow replay allocated another job")
-    conflict = api.operation("workflow.create_subtitles", dict(arguments, detectAsrOmissions=True), request_id=request_id)
+    conflict = api.operation("workflow.create_subtitles", dict(arguments, asrOmissionMode="targeted"), request_id=request_id)
     check(conflict["error"]["code"] == "request_conflict",
           "Changing the omission mode reused an already admitted workflow request")
     check(sorted((path, request["source_lang"], request["target_lang"], request["text"])
