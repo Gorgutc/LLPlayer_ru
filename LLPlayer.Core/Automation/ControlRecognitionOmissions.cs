@@ -1,30 +1,32 @@
 using System.Collections.Immutable;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using FlyleafLib.MediaPlayer.AsrOmissions;
 using LLPlayer.ControlApi;
 
 namespace LLPlayer.Core.Automation;
 
 /// <summary>Persists separately paged ASR suggestions without adding them to the subtitle document.</summary>
-public sealed record ControlRecognitionOmissions(bool Enabled, string Status, ImmutableArray<ControlOmissionCandidate> Candidates)
+public sealed record ControlRecognitionOmissions(bool Enabled, string Status, ImmutableArray<ControlOmissionCandidate> Candidates,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Mode = null)
 {
     private const int MaximumPageSize = 256;
 
-    public static ControlRecognitionOmissions Capture(AsrOmissionReport? report, bool requested)
+    public static ControlRecognitionOmissions Capture(AsrOmissionReport? report, bool requested, string? mode = null)
     {
         if (!requested)
-            return new(false, "disabled", []);
+            return new(false, "disabled", [], mode);
         if (report is null)
-            return new(true, "unavailable", []);
+            return new(true, "unavailable", [], mode);
 
         return new(report.Enabled, CamelCase(report.Status), report.Candidates.Select(candidate =>
             new ControlOmissionCandidate(candidate.Text, candidate.StartMs, candidate.EndMs,
                 CamelCase(candidate.Kind), candidate.ReviewOnlyReason is { } reason ? CamelCase(reason) : null,
                 candidate.FollowingBaselineCueIndex, candidate.FollowingBaselineStartMs, candidate.ChunkOffsetMs))
-            .ToImmutableArray());
+            .ToImmutableArray(), mode);
     }
 
-    public ControlOmissionSummary Summarize() => new(Enabled, Status, Candidates.Length);
+    public ControlOmissionSummary Summarize() => new(Enabled, Status, Candidates.Length, Mode);
 
     public ControlOmissionPage Read(ControlOmissionRead args)
     {

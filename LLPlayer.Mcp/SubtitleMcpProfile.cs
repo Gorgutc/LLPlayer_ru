@@ -24,13 +24,13 @@ internal sealed class SubtitleMcpProfile(string root)
     private static readonly IReadOnlyDictionary<string, Operation> Operations = new Operation[]
     {
         new(Probe, typeof(ProbeInput), "Probe a media file inside the approved library and return its source revision."),
-        new(Recognize, typeof(RecognitionInput), "Recognize the probed media and prepare a draft for external Russian translation. Omission suggestions are enabled unless detectAsrOmissions is false.", true),
+        new(Recognize, typeof(RecognitionInput), "Recognize the probed media and prepare a draft for external Russian translation. Set asrOmissionMode to full, targeted, or off for this job.", true),
         new(Omissions, typeof(ControlOmissionRead), "Read timed omission suggestions from a recognition or workflow job admitted by this bridge."),
         new(Read, typeof(DraftReadInput), "Read a page of the Russian translation draft created by this bridge."),
         new(Apply, typeof(DraftApplyInput), "Submit translations with the original cue IDs.", true),
         new(Commit, typeof(DraftInput), "Commit the complete Russian translation at its current revision.", true),
         new(Export, typeof(DraftInput), "Save the committed Russian SRT beside its source video without overwriting.", true),
-        new(Workflow, typeof(WorkflowInput), "Use the configured translator and save a Russian SRT beside each probed video without overwriting.", true),
+        new(Workflow, typeof(WorkflowInput), "Use the configured translator and save a Russian SRT beside each probed video without overwriting. Set asrOmissionMode to full, targeted, or off.", true),
     }.ToDictionary(operation => ToolName(operation.Id), StringComparer.Ordinal);
 
     private readonly ConcurrentDictionary<Guid, string> jobs = new();
@@ -104,6 +104,7 @@ internal sealed class SubtitleMcpProfile(string root)
                     recognition.SourceLanguage,
                     recognition.Engine,
                     recognition.DetectAsrOmissions,
+                    recognition.AsrOmissionMode,
                     externalTargetLanguage = "ru",
                     requirePhysicalSource = true,
                 };
@@ -123,6 +124,7 @@ internal sealed class SubtitleMcpProfile(string root)
                     sourceLanguage = workflow.SourceLanguage,
                     engine = workflow.Engine,
                     workflow.DetectAsrOmissions,
+                    workflow.AsrOmissionMode,
                     targetLanguage = "russian",
                     format = "srt",
                 };
@@ -219,10 +221,10 @@ internal sealed class SubtitleMcpProfile(string root)
     private sealed record JobInput(Guid JobId);
     private sealed record ProbeInput(string MediaPath, int? StreamIndex = null);
     private sealed record RecognitionInput(string MediaPath, string SourceRevision, int? StreamIndex = null,
-        string? SourceLanguage = null, string? Engine = null, bool? DetectAsrOmissions = null);
+        string? SourceLanguage = null, string? Engine = null, bool? DetectAsrOmissions = null, string? AsrOmissionMode = null);
     private sealed record WorkflowFile(string MediaPath, string SourceRevision, int? StreamIndex = null);
     private sealed record WorkflowInput(IReadOnlyList<WorkflowFile> Files, string? SourceLanguage = null, string? Engine = null,
-        bool? DetectAsrOmissions = null);
+        bool? DetectAsrOmissions = null, string? AsrOmissionMode = null);
     private record DraftInput(Guid JobId, string Revision);
     private sealed record DraftReadInput(Guid JobId, string Revision, int Offset = 0, int Limit = 64) : DraftInput(JobId, Revision);
     private sealed record DraftApplyInput(Guid JobId, string Revision, IReadOnlyList<CueTranslation> Cues) : DraftInput(JobId, Revision);

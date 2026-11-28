@@ -561,6 +561,7 @@ public class AudioReader : IDisposable
     private readonly Func<bool>? _preferCpu;
     private readonly bool _confirmProcessExit;
     private readonly bool _detectAsrOmissions;
+    private readonly bool _targetedAsrOmissions;
     internal AsrOmissionReport OmissionReport { get; private set; }
     internal bool StrictAlignment { get; init; }
     internal SrtAlignmentAudioWindow? AlignmentWindow { get; init; }
@@ -591,7 +592,7 @@ public class AudioReader : IDisposable
     /// when it returns true a chunk is transcribed on CPU instead of the configured GPU device. Null keeps
     /// the configured device (the interactive ASR path passes nothing, so its behaviour is unchanged).</param>
     public AudioReader(Config config, int subIndex, Func<bool>? preferCpu = null, bool enableVadSnapping = false,
-        bool confirmProcessExit = false, bool detectAsrOmissions = false)
+        bool confirmProcessExit = false, bool detectAsrOmissions = false, bool targetedAsrOmissions = false)
     {
         _config = config;
         _subIndex = subIndex;
@@ -599,6 +600,7 @@ public class AudioReader : IDisposable
         _enableVadSnapping = enableVadSnapping;
         _confirmProcessExit = confirmProcessExit;
         _detectAsrOmissions = detectAsrOmissions;
+        _targetedAsrOmissions = detectAsrOmissions && targetedAsrOmissions;
         OmissionReport = AsrOmissionReport.Initial(detectAsrOmissions,
             config.Subtitles.ASREngine == SubASREngineType.FasterWhisper);
         Log = new LogHandler(("[#1]").PadRight(8, ' ') + " [AudioReader   ] ");
@@ -647,6 +649,9 @@ public class AudioReader : IDisposable
         wave.Length is > WavHeaderSize and <= int.MaxValue && (wave.Length - WavHeaderSize) % sizeof(short) == 0
             ? (int)((wave.Length - WavHeaderSize) / sizeof(short))
             : 0;
+
+    internal static bool HasTrustedOmissionClock(bool trustedClock, bool decodeError, IReadOnlyList<int>? discontinuities) =>
+        trustedClock && !decodeError && discontinuities is not { Count: > 0 };
 
     private static ReadOnlySpan<short> Pcm(AudioChunk chunk) =>
         MemoryMarshal.Cast<byte, short>(chunk.Stream.GetBuffer().AsSpan(WavHeaderSize, chunk.Samples * sizeof(short)));
@@ -783,6 +788,8 @@ public class AudioReader : IDisposable
                 _config.Subtitles.ASREngine == SubASREngineType.FasterWhisper && SeparatePhantomEvidence is { } separate
                 ? new AsrPhantomAnalysis(separate, message => { if (CanWarn) Log.Warn(message); })
                 : null;
+            using AsrVadDetector? targetedOmissionVad = _targetedAsrOmissions && !StrictAlignment &&
+                _config.Subtitles.ASREngine == SubASREngineType.FasterWhisper ? AsrVadDetector.TryCreate() : null;
             await using IASRService asrService = _config.Subtitles.ASREngine switch
             {
                 SubASREngineType.WhisperCpp => new WhisperCppASRService(_config),
@@ -790,6 +797,8 @@ public class AudioReader : IDisposable
                 {
                     StrictAlignment = StrictAlignment,
                     CollectOmissionEvidence = _detectAsrOmissions && !StrictAlignment,
+                    TargetedOmissions = _targetedAsrOmissions,
+                    TargetedOmissionVad = targetedOmissionVad,
                     CollectPhantomCandidates = phantom is not null
                 },
                 _ => throw new InvalidOperationException()
@@ -852,6 +861,13 @@ public class AudioReader : IDisposable
 
                     List<(int Ordinal, SubtitleASRData Cue)>? buffered = phantom is null ? null : [];
                     int ordinal = -1;
+                    if (asrService is FasterWhisperASRService { TargetedOmissions: true, CollectOmissionEvidence: true } targeted)
+                    {
+                        targeted.TargetedOmissionClockTrusted = _isFile &&
+                            HasTrustedOmissionClock(chunk.TrustedClock, chunk.DecodeError, chunk.Discontinuities);
+                        if (!targeted.TargetedOmissionClockTrusted && CanWarn)
+                            Log.Warn($"Skipping the targeted ASR retry for chunk {chunk.ChunkNumber} because its audio clock is unreliable.");
+                    }
                     await foreach (var data in asrService.Do(chunk.Stream, token))
                     {
                         ordinal++;
@@ -1009,8 +1025,25 @@ public class AudioReader : IDisposable
                     {
                         token.ThrowIfCancellationRequested();
                         AsrOmissionEvidence? evidence = fasterWhisper.LastOmissionEvidence;
+                        long offset = (long)Math.Round(chunk.Start.TotalMilliseconds);
+                        if (_targetedAsrOmissions)
+                        {
+                            if (evidence?.TargetedCandidates is { } targetedCandidates)
+                            {
+                                analyzed = true;
+                                if (!suppressed)
+                                    candidates.AddRange(targetedCandidates.Select(candidate => candidate with
+                                    {
+                                        StartMs = candidate.StartMs + offset,
+                                        EndMs = candidate.EndMs + offset,
+                                        ChunkOffsetMs = candidate.ChunkOffsetMs + offset
+                                    }));
+                            }
+                            incomplete |= suppressed || evidence?.Status != AsrOmissionStatus.Analyzed;
+                            continue;
+                        }
                         AsrOmissionChunk? current = evidence?.Chunk is { } localEvidence
-                            ? localEvidence with { OffsetMs = (long)Math.Round(chunk.Start.TotalMilliseconds) }
+                            ? localEvidence with { OffsetMs = offset }
                             : null;
                         // Suggestions must not refer to A text which no longer exists in the document.
                         if (!suppressed && evidence is not null && current is not null && AsrOmissionDetector.ValidBaseline(current))
@@ -1177,9 +1210,11 @@ public class AudioReader : IDisposable
             {
                 int decodePass = ++passNumber;
                 bool trustedClock = true, reachedFileEnd = false, decodeError = false;
-                bool trackPhantomClock = SeparatePhantomEvidence is not null && _config.Subtitles.WordTimestamps && _isFile && !StrictAlignment;
+                bool trackEvidenceClock = _isFile && !StrictAlignment && _config.Subtitles.WordTimestamps &&
+                    (SeparatePhantomEvidence is not null ||
+                        (_targetedAsrOmissions && _config.Subtitles.ASREngine == SubASREngineType.FasterWhisper));
                 TimeSpan? previousFrameEnd = null;
-                (int Format, int Rate, ulong Layout)? previousPhantomFormat = null;
+                (int Format, int Rate, ulong Layout)? previousFrameFormat = null;
                 List<int>? discontinuities = null;
                 long frameClockTolerance = (long)Math.Ceiling(_stream.Timebase) + 1;
                 // Start each pass with a fresh, header-only WAV buffer (never the one just handed to the consumer).
@@ -1304,17 +1339,17 @@ public class AudioReader : IDisposable
                         waveDuration = waveDuration.Add(new TimeSpan((long)(_frame->duration * _stream.Timebase)));
 
                         TimeSpan frameTime = new((long)(framePts * _stream.Timebase) - demuxer.StartTime);
-                        if (trackPhantomClock)
+                        if (trackEvidenceClock)
                         {
                             var format = (_frame->format, _frame->sample_rate, _frame->ch_layout.u.mask);
                             bool cut = _frame->best_effort_timestamp == NoTs && _frame->pts == NoTs;
-                            if (previousPhantomFormat is { } oldFormat && oldFormat != format)
+                            if (previousFrameFormat is { } oldFormat && oldFormat != format)
                             {
                                 // A new resampler cannot lend context to a chunk on the preceding sample clock.
                                 decodePass = ++passNumber;
                                 cut |= chunkStart.HasValue;
                             }
-                            previousPhantomFormat = format;
+                            previousFrameFormat = format;
                             if (previousFrameEnd is { } expectedEnd && Math.Abs((frameTime - expectedEnd).Ticks) > frameClockTolerance)
                                 cut = true;
                             if (_frame->nb_samples <= 0 || _frame->sample_rate <= 0)
@@ -1918,6 +1953,9 @@ public partial class FasterWhisperASRService : IASRService
 {
     internal bool StrictAlignment { get; init; }
     internal bool CollectOmissionEvidence { get; init; }
+    internal bool TargetedOmissions { get; init; }
+    internal AsrVadDetector? TargetedOmissionVad { get; init; }
+    internal bool TargetedOmissionClockTrusted { get; set; }
     internal bool CollectPhantomCandidates { get; init; }
     internal AsrOmissionEvidence? LastOmissionEvidence { get; private set; }
     internal IReadOnlyList<AsrPhantomCandidate>? LastPhantomCandidates { get; private set; }
@@ -2430,11 +2468,12 @@ public partial class FasterWhisperASRService : IASRService
 
             // A has already been delivered exactly as before. Diagnostics reuse the selected chunk command,
             // language and PCM, leaving the first pass and normal subtitle pipeline independent.
-            if (omissionOutput is not null && IsSuccessfulAlignmentExit(exitCode, lastLine))
+            if (omissionOutput is not null && (!TargetedOmissions || TargetedOmissionClockTrusted) &&
+                IsSuccessfulAlignmentExit(exitCode, lastLine))
                 LastOmissionEvidence = await FasterWhisperOmissionCapture.CaptureAsync(baselineCommand: baseCmd,
                     baselineWave: waveStream, nativeBaselinePath: outputJsonPath, baselineOutput: omissionOutput,
                     language: _isLanguageDetect ? _detectedLanguage : _manualLanguage, priority: _processPriority,
-                    token: token).ConfigureAwait(false);
+                    token: token, targeted: TargetedOmissions, targetedVad: TargetedOmissionVad).ConfigureAwait(false);
         }
         finally
         {

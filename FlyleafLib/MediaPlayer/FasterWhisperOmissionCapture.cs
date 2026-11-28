@@ -2,12 +2,14 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using CliWrap;
 using CliWrap.EventStream;
 using FlyleafLib.MediaPlayer.AsrOmissions;
 using FlyleafLib.Plugins;
+using FlyleafLib.Vad;
 
 namespace FlyleafLib.MediaPlayer;
 
@@ -55,7 +57,7 @@ internal static class FasterWhisperOmissionCapture
 
     internal static async ValueTask<AsrOmissionEvidence> CaptureAsync(Command baselineCommand,
         MemoryStream baselineWave, string nativeBaselinePath, RunOutput baselineOutput, string? language,
-        ProcessPriorityClass priority, CancellationToken token)
+        ProcessPriorityClass priority, CancellationToken token, bool targeted = false, AsrVadDetector? targetedVad = null)
     {
         AsrOmissionEvidence unavailable = new(AsrOmissionStatus.Unavailable);
         string? ownedRoot = null;
@@ -78,10 +80,27 @@ internal static class FasterWhisperOmissionCapture
             string? effectiveLanguage = baseline?.Language ?? ReadOption(baselineArguments, "--language") ?? language;
             if (device is not ("cpu" or "cuda") || effectiveLanguage is null || !KnownLanguage.IsMatch(effectiveLanguage))
                 return unavailable;
-            if (string.Equals(ReadOption(baselineArguments, "--initial_prompt"), "None", StringComparison.OrdinalIgnoreCase))
-                return unavailable; // A already ran with the exact donor prompt setting.
+            if (IsDuplicateFullPass(baselineArguments, targeted))
+                return unavailable; // A already ran with the exact full donor settings.
+
+            IReadOnlyList<AsrOmissionDetector.TargetedWindow>? windows = null;
+            if (targeted)
+            {
+                if (targetedVad is null || !BitConverter.IsLittleEndian) return unavailable;
+                if (targetedVad.MeasureForPhantomFilter(MemoryMarshal.Cast<byte, short>(wave.Span[HeaderSize..]))
+                    is not { } voice) return unavailable;
+                token.ThrowIfCancellationRequested();
+                windows = AsrOmissionDetector.SelectTargetedWindows(a, voice.Intervals.Select(span =>
+                    new AsrOmissionInterval(SampleMilliseconds(span.StartSample), SampleMilliseconds(span.EndSample)))
+                    .ToArray(), SampleMilliseconds(voice.CoveredSamples));
+                if (windows.Count == 0) return new(AsrOmissionStatus.Analyzed, TargetedCandidates: []);
+            }
 
             string root = ownedRoot = Directory.CreateTempSubdirectory("llplayer-asr-omissions-").FullName;
+            if (windows is not null)
+                return await CaptureTargetedAsync(baselineCommand.TargetFilePath, baselineArguments, wave, root, device,
+                    effectiveLanguage, priority, a, windows, token).ConfigureAwait(false);
+
             string input = Path.Combine(root, "input.wav");
             await WriteWaveAsync(input, wave, token).ConfigureAwait(false);
             string donorOutput = Directory.CreateDirectory(Path.Combine(root, "b")).FullName;
@@ -110,7 +129,7 @@ internal static class FasterWhisperOmissionCapture
                 {
                     try
                     {
-                        status = await CaptureConfirmationAsync(baselineCommand.TargetFilePath, baselineArguments, wave,
+                        status = await CaptureTilesAsync(baselineCommand.TargetFilePath, baselineArguments, wave,
                             tiles, root, device, effectiveLanguage, priority, confirmations, token).ConfigureAwait(false);
                     }
                     catch (Exception e) when (IsDiagnosticFailure(e))
@@ -138,13 +157,32 @@ internal static class FasterWhisperOmissionCapture
         }
     }
 
-    private static async ValueTask<AsrOmissionStatus> CaptureConfirmationAsync(string enginePath,
+    internal static async ValueTask<AsrOmissionEvidence> CaptureTargetedAsync(string enginePath,
+        IReadOnlyList<string> baselineArguments, ReadOnlyMemory<byte> wave, string root, string device, string language,
+        ProcessPriorityClass priority, IReadOnlyList<AsrOmissionCue> baseline,
+        IReadOnlyList<AsrOmissionDetector.TargetedWindow> windows, CancellationToken token,
+        Func<IReadOnlyList<string>, Task<RunOutput?>>? run = null)
+    {
+        var tiles = windows.Select(window => new Tile((int)(window.StartMs * (SampleRate / 1000)),
+            (int)((window.EndMs - window.StartMs) * (SampleRate / 1000)))).ToArray();
+        List<AsrOmissionConfirmation> pieces = [];
+        AsrOmissionStatus status = await CaptureTilesAsync(enginePath, baselineArguments, wave, tiles, root,
+            device, language, priority, pieces, token, targeted: true, run: run).ConfigureAwait(false);
+        if (pieces.Count == 0) return new(AsrOmissionStatus.Unavailable);
+
+        var byOffset = windows.ToDictionary(window => window.StartMs);
+        var candidates = pieces.SelectMany(piece =>
+            AsrOmissionDetector.ScanTargetedWindow(baseline, piece.Cues, byOffset[piece.OffsetMs], token)).ToArray();
+        return new(status, TargetedCandidates: candidates);
+    }
+
+    private static async ValueTask<AsrOmissionStatus> CaptureTilesAsync(string enginePath,
         IReadOnlyList<string> baselineArguments, ReadOnlyMemory<byte> wave, IReadOnlyList<Tile> tiles, string root,
         string device, string language, ProcessPriorityClass priority, List<AsrOmissionConfirmation> confirmations,
-        CancellationToken token)
+        CancellationToken token, bool targeted = false, Func<IReadOnlyList<string>, Task<RunOutput?>>? run = null)
     {
         string tileDirectory = Directory.CreateDirectory(Path.Combine(root, "tiles")).FullName;
-        string output = Directory.CreateDirectory(Path.Combine(root, "c")).FullName;
+        string output = Directory.CreateDirectory(Path.Combine(root, targeted ? "b" : "c")).FullName;
         for (int index = 0; index < tiles.Count; index++)
         {
             Tile tile = tiles[index];
@@ -160,7 +198,9 @@ internal static class FasterWhisperOmissionCapture
         }
         List<string>? args = MakeArguments(baselineArguments, output, tileDirectory, device, language);
         if (args is null) return AsrOmissionStatus.Partial;
-        RunOutput? outputEvidence = await RunSupplementAsync(enginePath, args, priority, root, token).ConfigureAwait(false);
+        RunOutput? outputEvidence = run is null
+            ? await RunSupplementAsync(enginePath, args, priority, root, token).ConfigureAwait(false)
+            : await run(args).ConfigureAwait(false);
         if (outputEvidence is null || (outputEvidence.Device is not null && outputEvidence.Device != device))
             return AsrOmissionStatus.Partial;
 
@@ -168,14 +208,28 @@ internal static class FasterWhisperOmissionCapture
         for (int index = 0; index < tiles.Count; index++)
         {
             Tile tile = tiles[index];
-            NativeEvidence? evidence = ReadNative(Path.Combine(output, $"tile-{index:D5}.json"),
-                SampleMilliseconds(tile.SampleCount));
+            NativeEvidence? evidence;
+            try
+            {
+                evidence = ReadNative(Path.Combine(output, $"tile-{index:D5}.json"),
+                    SampleMilliseconds(tile.SampleCount), strictClocks: targeted);
+            }
+            catch (Exception e) when (targeted && IsDiagnosticFailure(e))
+            {
+                incomplete = true;
+                continue;
+            }
             if (evidence is null || (evidence.Language is not null && evidence.Language != language))
             {
                 incomplete = true;
                 continue;
             }
             confirmations.Add(new(SampleMilliseconds(tile.StartSample), evidence.Cues));
+        }
+        if (targeted && !incomplete && confirmations.Sum(piece => piece.Cues.Count) != outputEvidence.CueCount)
+        {
+            confirmations.Clear();
+            return AsrOmissionStatus.Partial;
         }
         return incomplete ? AsrOmissionStatus.Partial : AsrOmissionStatus.Analyzed;
     }
@@ -223,6 +277,9 @@ internal static class FasterWhisperOmissionCapture
             "--device", device, "--initial_prompt", "None", input]);
         return result;
     }
+
+    internal static bool IsDuplicateFullPass(IReadOnlyList<string> baselineArguments, bool targeted) =>
+        !targeted && string.Equals(ReadOption(baselineArguments, "--initial_prompt"), "None", StringComparison.OrdinalIgnoreCase);
 
     private static string? ReadOption(IReadOnlyList<string> args, string option)
     {
@@ -312,7 +369,7 @@ internal static class FasterWhisperOmissionCapture
         (evidence?.Cues.Count ?? 0) == observedCues &&
         (observedCues == 0 || evidence!.Cues.Any(cue => cue.Words.Count != 0));
 
-    private static NativeEvidence? ReadNative(string path, long? tileDuration = null)
+    private static NativeEvidence? ReadNative(string path, long? tileDuration = null, bool strictClocks = false)
     {
         if (!File.Exists(path)) return null;
         using FileStream file = File.OpenRead(path);
@@ -329,13 +386,16 @@ internal static class FasterWhisperOmissionCapture
             if (!ReadClock(segment, out long start, out long end) || !ReadText(segment, "text", out string text) ||
                 !segment.TryGetProperty("words", out var nativeWords) || nativeWords.ValueKind != JsonValueKind.Array)
                 return null;
+            if (strictClocks && (start < 0 || end <= start || end > tileDuration)) return null;
 
             List<AsrOmissionWord> words = [];
             foreach (var nativeWord in nativeWords.EnumerateArray())
             {
                 if (!ReadText(nativeWord, "word", out string word)) return null;
                 bool clockValid = ReadClock(nativeWord, out long wordStart, out long wordEnd);
-                if ((!clockValid || wordStart < 0 || wordEnd < wordStart) && tileDuration is null) return null;
+                if ((!clockValid || wordStart < 0 || wordEnd < wordStart) && (tileDuration is null || strictClocks))
+                    return null;
+                if (strictClocks && wordEnd > tileDuration) return null;
                 double? probability = null;
                 if (clockValid && wordStart >= 0 && wordEnd >= wordStart && (tileDuration is null || wordEnd <= tileDuration) &&
                     nativeWord.TryGetProperty("probability", out var p) && p.ValueKind == JsonValueKind.Number &&
