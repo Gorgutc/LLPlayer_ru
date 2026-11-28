@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
+using FlyleafLib.MediaPlayer;
 using LLPlayer.Avalonia.Services;
 
 namespace LLPlayer.Avalonia.Controls;
@@ -46,7 +47,7 @@ public sealed class SubtitleImageView : Control
         if (change.Property == ImageProperty)
         {
             bitmap?.Dispose();
-            bitmap = Image is { } img ? ToBitmap(img) : null;
+            bitmap = Image is { } img ? CopyBitmap(img.Bitmap) : null;
         }
     }
 
@@ -73,22 +74,25 @@ public sealed class SubtitleImageView : Control
         context.DrawImage(bitmap, new Rect(0, 0, bitmap.PixelSize.Width, bitmap.PixelSize.Height), dest);
     }
 
-    static WriteableBitmap? ToBitmap(SubtitleImage img)
+    internal static WriteableBitmap? CopyBitmap(BgraBitmap src)
     {
-        var src = img.Bitmap;
         if (src.Width <= 0 || src.Height <= 0)
             return null;
 
         WriteableBitmap wb = new(new PixelSize(src.Width, src.Height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Unpremul);
-        using ILockedFramebuffer fb = wb.Lock();
-        for (int y = 0; y < src.Height; y++)
+        try
         {
-            unsafe
+            using ILockedFramebuffer fb = wb.Lock();
+            for (int y = 0; y < src.Height; y++)
             {
-                new ReadOnlySpan<byte>(src.Data, y * src.Stride, src.Width * 4)
-                    .CopyTo(new Span<byte>((byte*)fb.Address + (long)y * fb.RowBytes, src.Width * 4));
+                unsafe
+                {
+                    new ReadOnlySpan<byte>(src.Data, y * src.Stride, src.Width * 4)
+                        .CopyTo(new Span<byte>((byte*)fb.Address + (long)y * fb.RowBytes, src.Width * 4));
+                }
             }
+            return wb;
         }
-        return wb;
+        catch { wb.Dispose(); throw; }
     }
 }

@@ -82,6 +82,8 @@ approval_mode = "approve"
 - `POST /v1/stop` — остановка после отмены и подтверждённой очистки. При `cleanup_pending` хост остаётся доступен для проверки заданий.
 - `POST /v1/restart` — та же очистка с запуском нового экземпляра. Ответ `202` подтверждает принятие запроса. Сверьте новую квитанцию обнаружения и `instanceId` через `/v1/identity`.
 
+Выделенный `--broker-serve` возвращает `409` с кодом `broker_managed_restart` на этот запрос. Его владелец управляет остановкой через `/v1/stop` и запускает новый экземпляр сам.
+
 ## Окна и команды Avalonia
 
 Выберите `sessionId` открытого окна из `llplayer_state` или `GET /v1/state`. Передайте его в MCP-вызове или в объекте `scope` для `POST /v1/operations`.
@@ -95,6 +97,24 @@ approval_mode = "approve"
 Значения `surface` — `commandPalette`, `debugOverlay`, `cheatSheet`, `about`, `settings`, `playbackSettings`, `pluginOptions`, `playlist`, `wordManager`, `subtitleExport`, `subtitleDownload`, `aiInsights`, `batch`, `pdicSettings`, `onlineVideo`, `translation`, `recognition`, `dubbing`, `audioCapture`, `videoCapture`. Доступность зависит от ОС, состояния выбранного окна и ресурсов. Для открытия основного окна приложения служит `ui.window.open`. Сведения о приложении возвращает `app.about`.
 
 ## Субтитры и задания
+
+### Субтитры открытого окна Avalonia
+
+Вызовите `subtitles.read` для выбранного слота и сохраните `revision` из страницы. Для реплики с
+`bitmap: true` передайте `slot`, `cueId` и `revision` в `subtitles.bitmap.read`. Ответ содержит
+`mediaType: "image/png"`, ширину, высоту и `pngBase64`. PNG ограничен одним МиБ. После изменения
+загруженных субтитров получите новую ревизию.
+
+Для экспорта текстовых реплик вызовите `subtitles.export` с идентификатором открытой сессии Avalonia.
+Передайте `slot`, `revision`, абсолютный локальный `path` и `format` (`srt`, `vtt` или `txt`). По умолчанию
+экспортируется исходный текст. Для перевода передайте `text: "translatedOnly"` либо
+`text: "translatedWithFallback"`. `translatedOnly` пропускает реплики без сохранённого перевода,
+`translatedWithFallback` включает их. Оба режима берут отображаемый текст реплики. Если перевод скрыт,
+экспортируется оригинал. Флаг `utf8Bom` переопределяет настройку окна, `speakerLabels` доступен для SRT.
+Существующий файл сохраняется при `overwrite: false`, это значение по умолчанию. Дождитесь результата
+задания и сверьте `path`, `cueCount` и `sha256`.
+
+### Фоновые задания
 
 1. Вызовите `media.probe` с абсолютным путём и выберите `streamIndex` из результата. Затем передайте путь, индекс и `sourceRevision` в `recognition.start`. Хост проверит, что исходный файл соответствует прочитанной ревизии. Выбор движка доступен через настройки распознавания или поле `engine`.
 2. Дождитесь завершения ASR. Сохраните `jobId` и `revision` документа из результата. Для перевода настроенным провайдером передайте их в `translation.start` вместе с `targetLanguage`. Параметры `start` и `count` выбирают диапазон реплик с индексами от нуля.

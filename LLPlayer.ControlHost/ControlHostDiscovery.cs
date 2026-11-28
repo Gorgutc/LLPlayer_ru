@@ -21,9 +21,9 @@ internal sealed class ControlHostDiscovery : IDisposable
         discoveryPath = Path.Combine(directory, "host.json");
     }
 
-    public static ControlHostDiscovery? TryAcquire()
+    public static ControlHostDiscovery? TryAcquire(string? privateDirectory = null)
     {
-        var directory = ControlPaths.UserConnectionDirectory;
+        var directory = privateDirectory ?? ControlPaths.UserConnectionDirectory;
         EnsurePrivateDirectory(directory);
         var lockPath = Path.Combine(directory, "control.lock");
         var options = new FileStreamOptions
@@ -58,8 +58,7 @@ internal sealed class ControlHostDiscovery : IDisposable
 
     public void BindState(string stateDirectory)
     {
-        // The discovery lock is user-wide; engine recovery evidence is stored under the
-        // bound state directory. A crash must not let a new profile bypass that evidence.
+        // Each discovery lock is bound to the state holding its engine recovery evidence.
         if (ownership.Length != 0)
         {
             if (ownership.Length > 32_768)

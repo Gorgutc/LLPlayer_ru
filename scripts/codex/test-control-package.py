@@ -30,11 +30,13 @@ CLIENT_INFO = {"name": "llplayer-package-smoke", "version": "1.0"}
 TIMEOUT = 25
 PROFILE = {"profileId": "default"}
 RESTART_PENDING = "restart-pending"
-# One concrete operation for each numbered row of the F-20 capability matrix.
+# Concrete operations from the F-20 capability matrix.
 MATRIX_OPERATIONS = {
     "media.open": "path",
     "streams.list": "kind",
     "subtitles.read": "slot",
+    "subtitles.bitmap.read": "cueId",
+    "subtitles.export": "path",
     "recognition.start": "mediaPath",
     "translation.start": "targetLanguage",
     "export.subtitles": "path",
@@ -165,7 +167,8 @@ class ApiClient:
         try:
             connection.request(method, route, json.dumps(value) if value is not None else None, headers)
             response = connection.getresponse()
-            check(response.status == status, f"{method} {route}: expected HTTP {status}, received {response.status}")
+            accepted = status if isinstance(status, tuple) else (status,)
+            check(response.status in accepted, f"{method} {route}: expected HTTP {status}, received {response.status}")
             body = response.read()
             return json.loads(body) if body else None
         finally:
@@ -792,11 +795,76 @@ def verify_crash_binding(discovery, host, environment):
             print(f"Preserved the state-binding fixture for recovery at {fixture}.")
 
 
+def verify_broker_state_isolation(host, environment):
+    for name in (".", "Automation", "BrokerControl"):
+        with tempfile.TemporaryDirectory(prefix="llplayer-package-broker-") as directory:
+            state = Path(directory).resolve(strict=True)
+            worker_state = state / "BrokerWorkerState"
+            config = worker_state / name
+            config.mkdir(parents=True)
+            discovery = worker_state / "BrokerControl" / "host.json"
+            args = ["--broker-serve", "--config-dir", str(config), "--state-dir", str(state)]
+            with run_companion(host, environment, args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+                wait_until(lambda: True if process.poll() is not None or discovery.is_file() else None,
+                           "Broker ControlHost did not reject or publish discovery")
+                check(process.returncode == 1 and not any(config.iterdir()) and not discovery.exists(),
+                      f"Broker ControlHost accepted its worker state {name} as configuration")
+    print("Broker state isolation check passed.")
+
+
+def verify_broker_worker_lifecycle(host, environment):
+    fixture = Path(tempfile.mkdtemp(prefix="llplayer-package-broker-lifecycle-")).resolve(strict=True)
+    config = fixture / "config"
+    state = fixture / "state"
+    worker_state = state / "BrokerWorkerState"
+    discovery = worker_state / "BrokerControl" / "host.json"
+    restart_marker = fixture / RESTART_PENDING
+    with cleanup_after(lambda: remove_released_fixture(fixture, discovery)):
+        config.mkdir()
+        state.mkdir()
+        args = ["--broker-serve", "--config-dir", str(config), "--state-dir", str(state)]
+        with run_companion(host, environment, args, stdout=subprocess.DEVNULL) as process:
+            manifest = wait_until(lambda: read_manifest(discovery, process, config),
+                                  "Broker ControlHost did not publish private discovery")
+            api, identity = attest_host(discovery, host, config, worker_state)
+            response = api.request("POST", "/v1/restart", status=(409, 202))
+            if response is None:
+                restart_marker.touch()
+                check(process.wait(timeout=TIMEOUT) == 0, "The unexpected restart did not stop its original host")
+
+                def replacement_host():
+                    if not discovery.is_file():
+                        return None
+                    replacement, current = attest_host(discovery, host, config, worker_state)
+                    return replacement if current["instanceId"] != manifest["instanceId"] else None
+
+                replacement = wait_until(replacement_host, "The unexpected restart left no verified replacement")
+                replacement.request("POST", "/v1/stop", status=202)
+                wait_until(lambda: True if not discovery.exists() and discovery.with_name("control.lock").stat().st_size == 0
+                           else None, "The unexpected replacement did not release its fixture state")
+                restart_marker.unlink()
+                raise SmokeError("Broker ControlHost accepted an unmanaged restart")
+
+            try:
+                check(response["error"]["code"] == "broker_managed_restart"
+                      and api.request("GET", "/v1/identity") == identity,
+                      "The restart rejection changed the managed worker or returned an unexpected error")
+            finally:
+                api.request("POST", "/v1/stop", status=202)
+                check(process.wait(timeout=TIMEOUT) == 0, "Broker ControlHost did not stop cleanly")
+    print("Broker worker lifecycle check passed.")
+
+
 def smoke(package):
     suffix = ".exe" if os.name == "nt" else ""
     host = package / f"LLPlayer.ControlHost{suffix}"
     mcp = package / "mcp" / f"LLPlayer.Mcp{suffix}"
     check(all(path.is_file() and not path.is_symlink() for path in (host, mcp)), "Missing packaged companion apphost")
+    environment = os.environ.copy()
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "LLPLAYER_FFMPEG_DIR", "LLPLAYER_AUDIO_BACKEND"):
+        environment.pop(name, None)
+    verify_broker_state_isolation(host, environment)
+    verify_broker_worker_lifecycle(host, environment)
     discovery = discovery_path()
     check(not os.path.lexists(discovery), "A discovery file already exists. The package test needs an idle control profile.")
 
@@ -806,9 +874,6 @@ def smoke(package):
         state_root = fixture / "state"
         state_directory = state_root / "LLPlayer"
         media = fixture / "input" / "pcm.wav"
-        environment = os.environ.copy()
-        for name in ("DISPLAY", "WAYLAND_DISPLAY", "LLPLAYER_FFMPEG_DIR", "LLPLAYER_AUDIO_BACKEND"):
-            environment.pop(name, None)
         environment["LLPLAYER_CONFIG_DIR"] = str(config)
         environment["LOCALAPPDATA" if os.name == "nt" else "XDG_STATE_HOME"] = str(state_root)
         # This test owns one apphost directly. A failing bridge must not spawn a detached replacement.

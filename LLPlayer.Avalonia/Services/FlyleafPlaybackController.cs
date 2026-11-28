@@ -490,7 +490,8 @@ public sealed partial class FlyleafPlaybackController : IPlaybackController, IRe
             List<CueInfo> snapshot = new(subs.Count);
             foreach (SubtitleData s in subs)
                 snapshot.Add(new CueInfo(s.Index, s.StartTime, s.EndTime, s.DisplayText ?? (s.IsBitmap ? "[image]" : ""), s.UseTranslated, manager.Language?.ISO6391 ?? "", player.Config.Subtitles.TranslateTargetLanguage.ToISO6391(), s.Text ?? "",
-                    source == null ? null : new SubtitleCueIdentity(new SubtitleCueToken(source, s)), s.IsBitmap, s.AssignedVoiceId, s.SpeakerId));
+                    source == null ? null : new SubtitleCueIdentity(new SubtitleCueToken(source, s)), s.IsBitmap, s.AssignedVoiceId, s.SpeakerId)
+                { HasStoredTranslation = s.IsTranslated });
             return snapshot;
         });
         if (source != null && !IsCurrentSubtitleCueSource(source)) return [];

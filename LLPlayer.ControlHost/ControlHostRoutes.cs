@@ -10,7 +10,7 @@ namespace LLPlayer.ControlHost;
 internal static class ControlHostRoutes
 {
     public static void Map(WebApplication app, ControlOperationCatalog catalog, ControlJobService jobs,
-        ControlGuiBroker broker, Guid instanceId, string stateDirectory, string credential, Action requestRestart)
+        ControlGuiBroker broker, Guid instanceId, string stateDirectory, string credential, Action? requestRestart)
     {
         var authorization = "Bearer " + credential;
         app.Use(async (http, next) =>
@@ -128,14 +128,17 @@ internal static class ControlHostRoutes
             response.OnCompleted(() =>
             {
                 if (restart)
-                    requestRestart();
+                    requestRestart?.Invoke();
                 app.Lifetime.StopApplication();
                 return Task.CompletedTask;
             });
             return Results.Accepted();
         }
         v1.MapPost("/stop", (HttpResponse response) => StopAsync(response, restart: false));
-        v1.MapPost("/restart", (HttpResponse response) => StopAsync(response, restart: true));
+        v1.MapPost("/restart", (HttpResponse response) => requestRestart is not null
+            ? StopAsync(response, restart: true)
+            : Task.FromResult<IResult>(Results.Conflict(ControlResult.Fail("broker_managed_restart",
+                "The broker worker must be restarted by its owner."))));
     }
 
     private static async Task StreamEventsAsync(HttpContext context, ControlJobService jobs, CancellationToken ct)

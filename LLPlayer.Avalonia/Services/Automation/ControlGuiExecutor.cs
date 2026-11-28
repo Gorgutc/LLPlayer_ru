@@ -88,6 +88,8 @@ internal sealed partial class ControlGuiExecutor(FlyleafPlaybackController playe
                     break;
                 case "subtitles.list": result = new[] { cues.Describe(0), cues.Describe(1) }; break;
                 case "subtitles.read": result = cues.Read(Arguments<ControlSubtitlePageRequest>()); break;
+                case "subtitles.bitmap.read": result = await ReadSubtitleBitmapAsync(Arguments<ControlSubtitleCueRequest>(), token); break;
+                case "subtitles.export": result = await ExportSubtitleSlotAsync(Arguments<ControlGuiSubtitleExport>(), token); break;
                 case "subtitles.set_visibility":
                     player.SubtitlesVisible = Arguments<ControlEnabled>().Enabled;
                     result = Applied();

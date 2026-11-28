@@ -95,9 +95,15 @@ public sealed partial class FlyleafPlaybackController
         return failures;
     }
     /// <summary>Copies only a currently owned row, serializing with OCR/media mutation; no native pointers escape.</summary>
-    public async Task<BgraBitmap?> GetCueBitmapAsync(CueInfo cue, int slot, CancellationToken cancellationToken = default)
+    public Task<BgraBitmap?> GetCueBitmapAsync(CueInfo cue, int slot, CancellationToken cancellationToken = default)
+        => CopyOwnedCueBitmapAsync(cue, slot, includeOcrImage: false, cancellationToken);
+
+    internal Task<BgraBitmap?> ReadControlCueBitmapAsync(CueInfo cue, int slot, CancellationToken cancellationToken)
+        => CopyOwnedCueBitmapAsync(cue, slot, includeOcrImage: true, cancellationToken);
+
+    async Task<BgraBitmap?> CopyOwnedCueBitmapAsync(CueInfo cue, int slot, bool includeOcrImage, CancellationToken cancellationToken)
     {
-        if (cancellationToken.IsCancellationRequested || !cue.IsBitmap || !string.IsNullOrEmpty(cue.OriginalText)
+        if (cancellationToken.IsCancellationRequested || !cue.IsBitmap || (!includeOcrImage && !string.IsNullOrEmpty(cue.OriginalText))
             || !IsCueCurrent(cue, slot) || cue.Identity?.Source is not SubtitleCueToken token) return null;
         BgraBitmap? result = null;
         await Recognition.MutateAsync(cancellation =>
@@ -107,10 +113,10 @@ public sealed partial class FlyleafPlaybackController
                 () => !cancellationToken.IsCancellationRequested && IsCueCurrent(cue, slot), () =>
                 {
                     SubtitleBitmapData? native = token.Cue.Bitmap;
-                    if (!string.IsNullOrEmpty(token.Cue.Text) || native == null) return;
+                    if (native == null || (!includeOcrImage && !string.IsNullOrEmpty(token.Cue.Text))) return;
                     if (native.TryCopyBitmap(2_097_152, cancellationToken, out byte[] bytes, out int width, out int height)
                         && !cancellationToken.IsCancellationRequested && IsCueCurrent(cue, slot)
-                        && ReferenceEquals(native, token.Cue.Bitmap) && string.IsNullOrEmpty(token.Cue.Text))
+                        && ReferenceEquals(native, token.Cue.Bitmap) && (includeOcrImage || string.IsNullOrEmpty(token.Cue.Text)))
                         result = new BgraBitmap(bytes, width, height);
                 }, cancellation);
         }).ConfigureAwait(false);
