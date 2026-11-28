@@ -91,6 +91,33 @@ public sealed class ControlSubtitleFileTests
         Assert.Equal(published, await File.ReadAllBytesAsync(path, fixture.Token));
     }
 
+    [AvaloniaFact]
+    public async Task Export_revision_includes_hidden_translation_availability()
+    {
+        await using Fixture fixture = new();
+        await fixture.OpenAsync();
+        const int slot = 1;
+        SubtitleData cue = Assert.Single(fixture.Player.SubtitlesManager[slot].SnapshotSubs());
+        cue.EnabledTranslated = false;
+        cue.TranslatedText = "hidden translation";
+        var before = await fixture.ReadCueAsync(slot);
+        Assert.False(before.Cue.Translated);
+        string path = Path.Combine(fixture.Directory, "translated.srt");
+        Task<ControlResult> ExportAsync(Guid revision, string destination) => fixture.InvokeAsync("subtitles.export", new
+        { slot, revision, path = destination, format = "srt", text = "translatedOnly" });
+
+        Assert.Null((await ExportAsync(before.Revision, path)).Error);
+        Assert.Contains("secondary cue", await File.ReadAllTextAsync(path, fixture.Token));
+
+        cue.TranslatedText = null;
+        string stalePath = Path.Combine(fixture.Directory, "stale.srt");
+        Assert.Equal("stale_revision", (await ExportAsync(before.Revision, stalePath)).Error?.Code);
+        Assert.False(File.Exists(stalePath));
+        var after = await fixture.ReadCueAsync(slot);
+        Assert.Equal(before.Cue, after.Cue);
+        Assert.Equal("no_text_cues", (await ExportAsync(after.Revision, stalePath)).Error?.Code);
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly TempDir state = new();
