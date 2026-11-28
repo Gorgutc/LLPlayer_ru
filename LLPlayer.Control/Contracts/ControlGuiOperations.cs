@@ -17,6 +17,11 @@ public sealed record ControlSubtitleLoad(int Slot, string Path);
 public sealed record ControlSubtitleSlot(int Slot);
 public sealed record ControlSubtitlePageRequest(int Slot, int Cursor = 0, int Limit = 100, Guid? Revision = null);
 public sealed record ControlSubtitleCueRequest(int Slot, Guid CueId, Guid Revision);
+public enum ControlGuiSubtitleFormat { Srt, Vtt, Txt }
+public enum ControlGuiSubtitleText { Original, TranslatedOnly, TranslatedWithFallback }
+public sealed record ControlGuiSubtitleExport(int Slot, Guid Revision, string Path, ControlGuiSubtitleFormat Format,
+    ControlGuiSubtitleText Text = ControlGuiSubtitleText.Original, bool? Utf8Bom = null,
+    bool SpeakerLabels = false, bool Overwrite = false);
 public sealed record ControlSubtitleDelay(int Slot, long DelayTicks);
 public sealed record ControlSubtitleTranslation(int Slot, bool Enabled);
 public enum ControlUiTheme { Dark, Light }
@@ -46,6 +51,10 @@ public sealed record ControlGuiCue(Guid Id, long StartTicks, long EndTicks, stri
     string? SourceLanguage, string? TargetLanguage, bool Translated, bool Bitmap, string? AssignedVoiceId,
     string? SpeakerId);
 public sealed record ControlGuiSubtitlePage(Guid Revision, int TotalCount, int? NextCursor, IReadOnlyList<ControlGuiCue> Cues);
+public sealed record ControlGuiSubtitleBitmap(int Slot, Guid Revision, Guid CueId, string MediaType,
+    int Width, int Height, byte[] PngBase64);
+public sealed record ControlGuiSubtitleExportResult(int Slot, Guid Revision, string Path, ControlGuiSubtitleFormat Format,
+    int CueCount, string Sha256);
 public sealed record ControlWaveformSnapshot(bool Enabled, bool Active, IReadOnlyList<float>? Peaks);
 public sealed record ControlAbLoopSnapshot(long? StartTicks, long? EndTicks, bool Enabled);
 public sealed record ControlGuiUiSnapshot(bool Fullscreen, bool Sidebar, bool AlwaysOnTop, ControlUiTheme? Theme = null,
@@ -92,6 +101,8 @@ public static class ControlGuiOperations
         Define<ControlSubtitleLoad, ControlGuiAction>("subtitles.load", "subtitles", "Load subtitles in the requested slot.", true),
         Define<Empty, ControlSubtitleSlotSnapshot[]>("subtitles.list", "subtitles", "Describe both visible subtitle slots."),
         Define<ControlSubtitlePageRequest, ControlGuiSubtitlePage>("subtitles.read", "subtitles", "Read a page of detached cue values from a slot."),
+        Define<ControlSubtitleCueRequest, ControlGuiSubtitleBitmap>("subtitles.bitmap.read", "subtitles", "Read one current bitmap cue as a bounded PNG, using the cue's slot, ID, and revision."),
+        Define<ControlGuiSubtitleExport, ControlGuiSubtitleExportResult>("subtitles.export", "subtitles", "Save the text of a loaded subtitle slot at a given revision to an explicit local path.", true),
         Define<ControlEnabled, ControlGuiAction>("subtitles.set_visibility", "subtitles", "Show or hide subtitles in the selected player.", true),
         Define<ControlSubtitleCueRequest, ControlGuiAction>("subtitles.seek_to_cue", "subtitles", "Seek to a cue from the current subtitle revision.", true),
         Define<ControlSubtitleCueRequest, ControlGuiAction>("subtitles.synchronize", "subtitles", "Align a cue from the current subtitle revision with the playhead.", true),

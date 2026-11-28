@@ -30,11 +30,13 @@ CLIENT_INFO = {"name": "llplayer-package-smoke", "version": "1.0"}
 TIMEOUT = 25
 PROFILE = {"profileId": "default"}
 RESTART_PENDING = "restart-pending"
-# One concrete operation for each numbered row of the F-20 capability matrix.
+# Concrete operations from the F-20 capability matrix.
 MATRIX_OPERATIONS = {
     "media.open": "path",
     "streams.list": "kind",
     "subtitles.read": "slot",
+    "subtitles.bitmap.read": "cueId",
+    "subtitles.export": "path",
     "recognition.start": "mediaPath",
     "translation.start": "targetLanguage",
     "export.subtitles": "path",

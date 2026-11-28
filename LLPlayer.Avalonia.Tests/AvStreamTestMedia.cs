@@ -71,6 +71,7 @@ internal sealed class AvStreamTestMedia : IDisposable
         var rect = (Flyleaf.FFmpeg.AVSubtitleRect*)Flyleaf.FFmpeg.Raw.av_mallocz((nuint)sizeof(Flyleaf.FFmpeg.AVSubtitleRect));
         var rects = (Flyleaf.FFmpeg.AVSubtitleRect**)Flyleaf.FFmpeg.Raw.av_mallocz((nuint)sizeof(nint));
         rects[0] = rect;
+        rect->type = Flyleaf.FFmpeg.AVSubtitleType.Bitmap;
         rect->w = 2; rect->h = 2; rect->nb_colors = 2; rect->linesize[0] = 2;
         rect->data[0] = (nint)Flyleaf.FFmpeg.Raw.av_malloc(4);
         rect->data[1] = (nint)Flyleaf.FFmpeg.Raw.av_mallocz(256 * sizeof(uint));
