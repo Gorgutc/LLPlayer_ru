@@ -16,11 +16,11 @@ internal static class Program
     {
         try
         {
-            var (configDir, stateDir) = ParsePaths(args);
+            var (configDir, stateDir, brokerWorker) = ParsePaths(args);
             if (args.FirstOrDefault() == "--detach")
                 return Detach(configDir, stateDir);
-            var result = await ServeAsync(configDir, stateDir);
-            return result == RestartRequested ? Detach(configDir, stateDir) : result;
+            var result = await ServeAsync(configDir, stateDir, brokerWorker);
+            return result == RestartRequested ? Detach(configDir, stateDir, brokerWorker) : result;
         }
         catch (ControlException exception)
         {
@@ -34,32 +34,46 @@ internal static class Program
         }
     }
 
-    private static (string ConfigDir, string StateDir) ParsePaths(string[] args)
+    private static (string ConfigDir, string StateDir, bool BrokerWorker) ParsePaths(string[] args)
     {
         var (configDir, stateDir) = ControlPaths.DefaultAppDirectories();
         if (args.Length == 0)
-            return (configDir, stateDir);
-        if (args[0] is not ("--detach" or "--serve") || args.Length % 2 != 1)
-            throw new ArgumentException("Expected --serve or --detach and optional directory pairs.");
+            return (configDir, stateDir, false);
+        if (args[0] is not ("--detach" or "--serve" or "--broker-serve") || args.Length % 2 != 1)
+            throw new ArgumentException("Expected --serve, --detach, or --broker-serve and directory pairs.");
+        var brokerWorker = args[0] == "--broker-serve";
+        var configProvided = false;
+        var stateProvided = false;
         for (var i = 1; i < args.Length; i += 2)
         {
             var path = Path.GetFullPath(args[i + 1]);
             switch (args[i])
             {
                 case "--config-dir":
+                    configProvided = true;
                     configDir = path;
                     break;
                 case "--state-dir":
+                    stateProvided = true;
                     stateDir = path;
                     break;
                 default:
                     throw new ArgumentException("Unknown directory option.");
             }
         }
-        return (configDir, stateDir);
+        if (brokerWorker)
+        {
+            var (defaultConfig, defaultState) = ControlPaths.DefaultAppDirectories();
+            if (!configProvided || !stateProvided || ControlPaths.SameDirectory(configDir, defaultConfig) ||
+                ControlPaths.SameDirectory(stateDir, defaultState) || ControlPaths.SameDirectory(configDir, defaultState) ||
+                ControlPaths.SameDirectory(stateDir, defaultConfig) || ControlPaths.SameDirectory(configDir, stateDir) ||
+                !ControlPaths.IsPhysicalPath(configDir) || !ControlPaths.IsPhysicalPath(stateDir))
+                throw new ArgumentException("The broker worker requires separate explicit physical configuration and state directories.");
+        }
+        return (configDir, stateDir, brokerWorker);
     }
 
-    private static int Detach(string configDir, string stateDir)
+    private static int Detach(string configDir, string stateDir, bool brokerWorker = false)
     {
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Apphost path is unavailable.");
         var setsid = !OperatingSystem.IsWindows() && File.Exists("/usr/bin/setsid");
@@ -79,7 +93,7 @@ internal static class Program
         }
         if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
             psi.ArgumentList.Add(typeof(Program).Assembly.Location);
-        psi.ArgumentList.Add("--serve");
+        psi.ArgumentList.Add(brokerWorker ? "--broker-serve" : "--serve");
         psi.ArgumentList.Add("--config-dir");
         psi.ArgumentList.Add(configDir);
         psi.ArgumentList.Add("--state-dir");
@@ -93,9 +107,16 @@ internal static class Program
         return process is null ? 1 : 0;
     }
 
-    private static async Task<int> ServeAsync(string configDir, string stateDir)
+    private static async Task<int> ServeAsync(string configDir, string stateDir, bool brokerWorker)
     {
-        using var ownership = ControlHostDiscovery.TryAcquire();
+        if (brokerWorker)
+        {
+            stateDir = Path.Combine(stateDir, "BrokerWorkerState");
+            if (!ControlPaths.IsPhysicalPath(stateDir, allowMissingLeaf: true))
+                throw new ArgumentException("The broker worker state must be a physical directory.");
+            Directory.CreateDirectory(stateDir);
+        }
+        using var ownership = ControlHostDiscovery.TryAcquire(brokerWorker ? Path.Combine(stateDir, "BrokerControl") : null);
         if (ownership is null)
             return 0;
 
