@@ -1,0 +1,292 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { omissionDetection, omissionsReadTool, readOwnedOmissions } from './asr-omissions.mjs';
+
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+const cueId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const sha256 = /^[a-f0-9]{64}$/i;
+const session = /^ses_[a-z0-9]{1,128}$/i;
+export const gpuRouteModels = Object.freeze({
+  strata: 'qwen3.8-flash-next-unsloth-ud-q4_k_xl',
+  'broker-worker': 'qwen3.8-27b-turbo-fable-cold-fusion-735-882-heretic-uncensored-neo-coder-max-mtp',
+});
+const scope = { profileId: 'default', sessionId: null };
+const rowKeys = ['mediaPath', 'requestId', 'jobId', 'documentId', 'draftRevision', 'cueCount', 'revision', 'status', 'reasonCode'];
+const error = (code, message) => Object.assign(Error(message), { code });
+const unavailable = message => error('gpu_unavailable', message);
+const unsettled = message => error('gpu_settlement_unconfirmed', message);
+const hashJson = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const samePath = (first, second) => typeof first === 'string' && typeof second === 'string' &&
+  isAbsolute(first) && isAbsolute(second) && (process.platform === 'win32'
+    ? resolve(first).toLowerCase() === resolve(second).toLowerCase() : resolve(first) === resolve(second));
+const isOwnedJob = file => uuid.test(file?.jobId) && Number.isSafeInteger(file.revision) && file.revision > 0;
+const isReady = file => file?.status === 'awaitingTranslation' && isOwnedJob(file) &&
+  uuid.test(file.documentId) && sha256.test(file.draftRevision) && Number.isSafeInteger(file.cueCount) && file.cueCount > 0;
+const knownFailure = file => file?.status === 'failed' && /^[a-z][a-z0-9_]{0,63}$/.test(file.reasonCode) &&
+  (isOwnedJob(file) || file.jobId == null && file.revision == null) && file.draftRevision == null && file.cueCount == null;
+const emptyDraft = file => file?.status === 'awaitingTranslation' && isOwnedJob(file) &&
+  file.cueCount === 0 && file.reasonCode === 'no_text_cues';
+const ownsRow = (file, attested) => rowKeys.every(key => file?.[key] === attested?.[key]);
+
+function requestId(batchId, index) {
+  const bytes = createHash('sha256').update('llplayer.whisper.recognition:' + batchId + ':' + index).digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x80;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
+
+function approvedFiles(workflow) {
+  if (workflow.compute !== 'gpu' || !uuid.test(workflow.workflowId) || !['ru', 'russian'].includes(workflow.targetLanguage) ||
+    !Array.isArray(workflow.files) || workflow.files.length < 1 || workflow.files.length > 16)
+    throw unavailable('The dedicated Whisper route requires a bounded list of local source files and Russian output.');
+  return workflow.files.map(({ mediaPath, streamIndex, sourceLanguage, sourceRevision }, index) => {
+    if (!isAbsolute(mediaPath) || !Number.isSafeInteger(streamIndex) || streamIndex < 0 ||
+      !/^[a-z]{2}$/.test(sourceLanguage) || !sha256.test(sourceRevision))
+      throw unavailable('The GPU source must have a physical path, exact audio stream, language and source revision.');
+    return { mediaPath, streamIndex, sourceLanguage, sourceRevision, requestId: requestId(workflow.workflowId, index) };
+  });
+}
+
+function planMatches(plan, { workflowId, detectAsrOmissions }, expected) {
+  const explicit = detectAsrOmissions !== undefined;
+  return plan?.schema === (explicit ? 2 : 1) && plan.detectAsrOmissions === detectAsrOmissions &&
+    plan.batchId === workflowId && plan.targetLanguage === 'ru' &&
+    Array.isArray(plan.files) && plan.files.length === expected.length &&
+    plan.files.every((file, index) => {
+      const source = expected[index];
+      return file && file.mediaPath === source.mediaPath && file.streamIndex === source.streamIndex &&
+        file.sourceLanguage === source.sourceLanguage && file.sourceRevision === source.sourceRevision &&
+        file.requestId === source.requestId;
+    });
+}
+
+function verifyTerminal(settlement, journal, state) {
+  if (!settlement || settlement.batchId !== state.batchId || settlement.sessionId !== state.sessionId ||
+    !['success', 'failed'].includes(settlement.status) || typeof settlement.leaseId !== 'string' || !settlement.leaseId ||
+    settlement.cleanup?.verified !== true || settlement.cleanup.engine !== 'llplayer-whisper' ||
+    settlement.cleanup.nativeFree !== true || settlement.cleanup.drainVerified !== true ||
+    settlement.restore?.verified !== true || settlement.restore.modelKey !== state.model)
+    throw unsettled('GPU cleanup, worker drain, and exact model restore are unconfirmed.');
+  const expected = state.plan.files;
+  if (journal?.schema !== 1 || journal.instanceId !== state.binding.instanceId ||
+    journal.phase !== 'terminal' || journal.cancelRequested !== false || journal.error != null || journal.pending !== null ||
+    journal.identity?.batchId !== state.batchId || journal.identity.ownerSessionId !== state.sessionId ||
+    journal.identity.planDigest !== state.planDigest || journal.identity.leaseId !== settlement.leaseId ||
+    !Array.isArray(settlement.files) || settlement.files.length !== expected.length ||
+    !Array.isArray(journal.files) || journal.files.length !== expected.length)
+    throw unsettled('The dedicated worker did not attest every approved source for this GPU batch.');
+  let readyCount = 0;
+  const seenJobs = new Set();
+  for (const [index, file] of settlement.files.entries()) {
+    const source = expected[index];
+    if (!file || file.mediaPath !== source.mediaPath || file.requestId !== source.requestId ||
+      !ownsRow(file, journal.files[index]) || file.jobId != null && (!uuid.test(file.jobId) || seenJobs.has(file.jobId.toLowerCase())))
+      throw unsettled('A GPU file outcome has an ambiguous job or source identity.');
+    if (isReady(file)) readyCount++;
+    else if (!knownFailure(file) && !emptyDraft(file))
+      throw unsettled('A GPU file outcome is not a verified isolated failure or ready draft.');
+    if (file.jobId) seenJobs.add(file.jobId.toLowerCase());
+  }
+  if ((settlement.status === 'success') !== (readyCount === expected.length))
+    throw unsettled('The GPU batch status differs from its verified file outcomes.');
+}
+
+function sourceCues(draft, file) {
+  if (draft?.documentId !== file.documentId || draft.revision !== file.draftRevision ||
+    draft.targetLanguage !== 'ru' || draft.totalCount !== file.cueCount ||
+    !Array.isArray(draft.cues) || draft.cues.length !== file.cueCount)
+    throw unsettled('The dedicated draft does not match its attested document revision.');
+  const seen = new Set();
+  return draft.cues.map(cue => {
+    if (!cueId.test(cue?.cueId) || seen.has(cue.cueId.toLowerCase()) ||
+      typeof cue.start !== 'string' || typeof cue.end !== 'string' || typeof cue.text !== 'string')
+      throw unsettled('The dedicated draft contains an invalid or duplicate cue.');
+    seen.add(cue.cueId.toLowerCase());
+    return { cueId: cue.cueId, start: cue.start, end: cue.end, text: cue.text };
+  });
+}
+
+export function createGpuRoute({ resolveLocalRoute, provision, broker, readBrokerJournal, connectDraft }) {
+  async function initiatingRoute(workflow, context) {
+    const route = typeof resolveLocalRoute === 'function' && await resolveLocalRoute(context);
+    if (!route || route.sessionId !== workflow.sessionId || !session.test(route.sessionId) ||
+      !Object.hasOwn(gpuRouteModels, route.provider) || gpuRouteModels[route.provider] !== route.model ||
+      typeof provision !== 'function' || typeof broker?.run !== 'function' || typeof broker?.status !== 'function' ||
+      typeof readBrokerJournal !== 'function' || typeof connectDraft !== 'function')
+      throw unavailable('The current native OpenCode session has no qualified local GPU route.');
+    return route;
+  }
+
+  function ownedState(state, workflow, route, files) {
+    if (state?.schema !== 1 || state.kind !== 'gpu' || state.batchId !== workflow.workflowId || state.sessionId !== route.sessionId ||
+      state.provider !== route.provider || state.model !== route.model ||
+      !['admission_pending', 'settled'].includes(state.phase) || !uuid.test(state.binding?.instanceId) ||
+      !planMatches(state.plan, workflow, files) || state.planDigest !== hashJson(state.plan))
+      throw unsettled('The saved GPU admission belongs to a different plan, owner, or dedicated host.');
+    return state;
+  }
+
+  async function clientFor(file, workflow, context, options = {}) {
+    const route = await initiatingRoute(workflow, context);
+    const state = ownedState(workflow.routeState, workflow, route, approvedFiles(workflow));
+    const selected = state.terminalFiles?.filter(row => row.mediaPath === file.mediaPath && row.jobId === file.draft?.jobId);
+    const registered = selected?.[0];
+    if (state.phase !== 'settled' || selected?.length !== 1 || !isReady(registered) ||
+      registered.documentId !== file.draft.documentId || registered.draftRevision !== file.draft.revision ||
+      file.routeBinding?.batchId !== state.batchId || file.routeBinding.instanceId !== state.binding.instanceId ||
+      file.routeBinding.jobId !== registered.jobId || file.routeBinding.requestId !== registered.requestId)
+      throw unsettled('The requested draft is outside the owned dedicated GPU binding.');
+    return connectDraft({
+      batchId: state.batchId, binding: state.binding, file: registered, signal: context?.signal,
+      exportJobId: options.exportJobId,
+    });
+  }
+
+  return {
+    async recognize(workflow, save, context) {
+      context?.signal?.throwIfAborted();
+      const firstAttempt = workflow.routeState == null;
+      if (firstAttempt) await context.verifyRequestedModel();
+      const route = await initiatingRoute(workflow, context);
+      const files = approvedFiles(workflow);
+      const { detectAsrOmissions } = workflow;
+      if (detectAsrOmissions !== undefined && typeof detectAsrOmissions !== 'boolean')
+        throw error('invalid_arguments', 'detectAsrOmissions must be a boolean.');
+      let state = workflow.routeState;
+      if (firstAttempt) {
+        let prepared;
+        try {
+          prepared = await provision({ batchId: workflow.workflowId, targetLanguage: 'ru', files, detectAsrOmissions,
+            signal: context?.signal });
+        } catch (cause) {
+          if (cause?.name === 'AbortError') throw cause;
+          throw unavailable('A trusted dedicated CUDA ControlHost and broker plan are not available.');
+        }
+        state = {
+          schema: 1, kind: 'gpu', phase: 'admission_pending', batchId: workflow.workflowId, sessionId: route.sessionId,
+          provider: route.provider, model: route.model, binding: prepared?.binding,
+          plan: prepared?.plan, planDigest: prepared?.plan ? hashJson(prepared.plan) : null,
+        };
+        ownedState(state, workflow, route, files);
+        await save(state);
+      } else {
+        ownedState(state, workflow, route, files);
+      }
+
+      const brokerBinding = {
+        batchId: state.batchId, sessionId: state.sessionId, provider: state.provider, model: state.model,
+        expectedPlanDigest: state.planDigest, signal: context?.signal,
+      };
+      let settlement;
+      let journal;
+      try {
+        settlement = firstAttempt ? await broker.run(brokerBinding) : await broker.status(brokerBinding);
+        if (settlement) journal = await readBrokerJournal(brokerBinding);
+      } catch {
+        throw unsettled('The original GPU batch could not be read back. Keep its saved admission and inspect it before retry.');
+      }
+      verifyTerminal(settlement, journal, state);
+      const outcomes = [];
+      for (const file of settlement.files) {
+        if (!isReady(file)) {
+          outcomes.push({ mediaPath: file.mediaPath, error: {
+            code: file.reasonCode,
+            message: file.reasonCode === 'no_text_cues' ? 'Whisper returned no source cues.' : 'The dedicated Whisper job failed.',
+          } });
+          continue;
+        }
+        const client = await connectDraft({ batchId: state.batchId, binding: state.binding, file, signal: context?.signal });
+        const draft = await client.readDraft({ jobId: file.jobId, revision: file.draftRevision });
+        let omissions;
+        if (detectAsrOmissions !== undefined) {
+          const job = await client.getJob(file.jobId, { operation: 'recognition.start' });
+          const summary = job?.value;
+          if (job?.jobId !== file.jobId || job.status !== 'awaitingTranslation' || summary?.documentId !== file.documentId ||
+              summary.revision !== file.draftRevision || summary.selectedCount !== file.cueCount)
+            throw unsettled('The omission summary is outside the attested GPU recognition job.');
+          omissions = omissionDetection(summary.omissionDetection, detectAsrOmissions);
+        }
+        outcomes.push({
+          mediaPath: file.mediaPath,
+          ...(omissions === undefined ? {} : { omissionDetection: omissions }),
+          draft: {
+            jobId: file.jobId, documentId: file.documentId, revision: file.draftRevision, totalCount: file.cueCount,
+            sourceCues: sourceCues(draft, file), mediaPath: file.mediaPath, targetLanguage: 'ru',
+          },
+          routeBinding: {
+            batchId: state.batchId, instanceId: state.binding.instanceId, jobId: file.jobId, requestId: file.requestId,
+          },
+        });
+      }
+      await save({ ...state, phase: 'settled', terminalFiles: settlement.files });
+      return { files: outcomes, cleanup: settlement.cleanup, restore: settlement.restore };
+    },
+
+    clientFor,
+    async readOmissions(file, workflow, context, options) {
+      const client = await clientFor(file, workflow, context);
+      return client.readOmissions(options, workflow.detectAsrOmissions);
+    },
+  };
+}
+
+const draftOperations = new Map([
+  [omissionsReadTool, 'recognition.omissions.read'],
+  ['llplayer_translation_document_read', 'translation.document.read'],
+  ['llplayer_translation_document_apply', 'translation.document.apply'],
+  ['llplayer_translation_document_commit', 'translation.document.commit'],
+  ['llplayer_subtitles_document_read', 'subtitles.document.read'],
+  ['llplayer_export_subtitles', 'export.subtitles'],
+]);
+
+export function createGpuDraftConnector({ connect, createClient }) {
+  return async function connectDraft({ binding, file, exportJobId, signal }) {
+    if (!isReady(file) || !isAbsolute(file.mediaPath) || exportJobId != null && !uuid.test(exportJobId))
+      throw unsettled('The dedicated publication job or export binding is invalid.');
+    const destination = join(dirname(file.mediaPath), basename(file.mediaPath, extname(file.mediaPath)) + '.ru.srt');
+    const request = await connect(binding, signal);
+    let exportId = exportJobId;
+    async function call(name, args) {
+      if (args.sessionId != null) throw unsettled('The dedicated GPU ControlHost has no desktop session.');
+      if (name === 'llplayer_job_get') {
+        if (args.jobId !== file.jobId && !(exportId && args.jobId === exportId))
+          throw unsettled('This job does not belong to the owned GPU draft or its publication.');
+        const value = await request('/v1/jobs/' + args.jobId + '?profileId=default', undefined, signal);
+        const operationId = args.jobId === file.jobId ? 'recognition.start' : 'export.subtitles';
+        if (value?.jobId !== args.jobId || value.operationId !== operationId)
+          throw unsettled('The dedicated ControlHost returned a different job.');
+        return { jobId: null, revision: null, value, error: null };
+      }
+      const operationId = draftOperations.get(name);
+      if (!operationId || args.input?.jobId !== file.jobId)
+        throw unsettled('The operation is outside the owned GPU draft.');
+      if (operationId.startsWith('translation.document.') && args.input.revision !== file.draftRevision)
+        throw unsettled('The requested translation is outside the owned GPU draft revision.');
+      const publishing = operationId === 'export.subtitles';
+      const directMutation = operationId === 'translation.document.apply' || operationId === 'translation.document.commit';
+      if ((publishing || directMutation) && !uuid.test(args.requestId))
+        throw unsettled('A published operation requires the exact journaled request ID.');
+      if ((directMutation || publishing && args.expectedRevision != null) &&
+        (!Number.isSafeInteger(args.expectedRevision) || args.expectedRevision < 1))
+        throw unsettled('A published operation requires a valid numeric job revision.');
+      if (publishing && (Object.hasOwn(args.input, 'path') && !samePath(args.input.path, destination) ||
+        args.input.overwrite === true || !sha256.test(args.input.revision) ||
+        args.input.format !== 'srt' || args.input.text !== 'translatedOnly'))
+        throw unsettled('The requested export leaves the owned Russian sidecar path or format.');
+      const reply = await request('/v1/operations', {
+        requestId: args.requestId ?? randomUUID(), operationId, scope, expectedRevision: args.expectedRevision ?? null,
+        arguments: publishing ? { ...args.input, path: destination, overwrite: false, speakerLabels: false } : args.input,
+      }, signal);
+      if (publishing && !reply.error && uuid.test(reply.jobId)) {
+        if (exportId && reply.jobId !== exportId)
+          throw unsettled('The dedicated ControlHost returned a different export job.');
+        exportId = reply.jobId;
+      }
+      return reply;
+    }
+    return Object.assign(createClient({ call }), {
+      readOmissions: (options, enabled) => readOwnedOmissions(call, file.jobId, enabled, options),
+    });
+  };
+}
