@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace LLPlayer.ControlApi;
 
@@ -14,7 +15,12 @@ public sealed record ControlJob(
     JsonElement? Value = null, ControlError? Error = null);
 
 public sealed record ControlJobPage(IReadOnlyList<ControlJob> Items, string? NextCursor = null);
-public sealed record ControlJobAction(Guid JobId, ControlScope Scope, bool AcknowledgeUnknownEffect = false);
+public sealed record ControlJobAction(Guid JobId, ControlScope Scope, bool AcknowledgeUnknownEffect = false)
+{
+    /// <summary>Limits cancellation to an active worker and acknowledges a settled job without changing it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ActiveOnly { get; init; }
+}
 
 public interface IControlJobService
 {
