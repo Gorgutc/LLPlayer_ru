@@ -37,6 +37,10 @@ DOCUMENTS = (Path("AGENTS.md"),) + tuple(
     for name in ("llplayer-subtitles", "llplayer-subtitle-review", "llplayer-batch-translation")
 )
 SKILL_SUPPORT = (Path(".opencode/skills/llplayer-subtitles/recheck-window.mjs"),)
+SUBTITLE_ENTRYPOINTS = (
+    Path(".opencode/skills/llplayer-translate-subtitles/SKILL.md"),
+    Path(".opencode/commands/subtitles.md"),
+)
 
 
 class InstallError(RuntimeError):
@@ -215,6 +219,14 @@ def snapshots(source, project, settings, expected_sha256):
                    for path in DOCUMENTS)
     changes.extend(Change(path, read_file(project / path, required=False), read_file(source / "project" / path))
                    for path in SKILL_SUPPORT)
+    for path in SUBTITLE_ENTRYPOINTS:
+        target = project / path
+        check_parents(target.parent)
+        before = None if checked_node(target.parent) is None else read_file(target, required=False)
+        after = read_file(source / "project" / path)
+        if before is not None and before != after:
+            raise InstallError(f"Subtitle entrypoint already exists with different contents: {path}")
+        changes.append(Change(path, before, after))
     changes.append(Change(CONFIG, original_config, new_config))
     return changes
 
@@ -303,18 +315,28 @@ def install(source, project, settings, backup, expected_sha256):
             raise InstallError(f"Project changed during the backup: {change.relative}")
 
     applied = []
-    created_module = False
+    created_directories = []
     try:
+        check_parents(project / MODULE)
         (project / MODULE).mkdir()
-        created_module = True
+        created_directories.append(MODULE)
+        for path in SUBTITLE_ENTRYPOINTS:
+            directory = project / path.parent
+            check_parents(directory)
+            if checked_node(directory) is None:
+                directory.mkdir()
+                created_directories.append(path.parent)
         for change in changes:
-            atomic_change(project / change.relative, change.before, change.after)
-            applied.append(change)
+            if change.before != change.after:
+                atomic_change(project / change.relative, change.before, change.after)
+                applied.append(change)
         for change in changes:
             if sha256(read_file(project / change.relative)) != sha256(change.after):
                 raise InstallError(f"Install verification failed: {change.relative}")
-        for directory in {project / change.relative.parent for change in changes}:
-            sync_directory(directory)
+        directories = {change.relative.parent for change in changes}
+        directories.update(path.parent for path in created_directories)
+        for directory in directories:
+            sync_directory(project / directory)
         write_backup(backup / "install-receipt.json", json_bytes(receipt))
     except Exception as failure:
         errors = []
@@ -325,11 +347,12 @@ def install(source, project, settings, backup, expected_sha256):
                     atomic_change(path, change.after, change.before)
             except (InstallError, OSError) as error:
                 errors.append(f"{change.relative}: {error}")
-        if created_module:
+        for directory in reversed(created_directories):
             try:
-                (project / MODULE).rmdir()
-            except OSError as error:
-                errors.append(f"{MODULE}: {error}")
+                physical_directory(project / directory)
+                (project / directory).rmdir()
+            except (InstallError, OSError) as error:
+                errors.append(f"{directory}: {error}")
         if errors:
             raise InstallError("Install failed and conflicting changes were left in place: "
                                + "; ".join(errors)) from failure

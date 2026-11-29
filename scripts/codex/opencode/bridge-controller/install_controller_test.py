@@ -18,6 +18,12 @@ module_spec.loader.exec_module(installer)
 
 
 RECHECK = Path(".opencode/skills/llplayer-subtitles/recheck-window.mjs")
+SUBTITLE_SKILL = Path(".opencode/skills/llplayer-translate-subtitles/SKILL.md")
+SUBTITLE_COMMAND = Path(".opencode/commands/subtitles.md")
+SUBTITLE_ENTRYPOINTS = {
+    SUBTITLE_SKILL: b"subtitle workflow\n",
+    SUBTITLE_COMMAND: b"subtitle command\n",
+}
 
 
 class InstallTests(unittest.TestCase):
@@ -58,6 +64,9 @@ class InstallTests(unittest.TestCase):
             self.write(self.project / path, b"old\r\n")
             self.write(self.source / "project" / path, b"new\n")
         self.write(self.source / "project" / RECHECK, b"recheck runner")
+        for path, contents in SUBTITLE_ENTRYPOINTS.items():
+            self.write(self.source / "project" / path, contents)
+        self.write(self.source / "project/.opencode/commands/unrelated.md", b"not part of the install")
 
     @staticmethod
     def write(path, contents):
@@ -105,6 +114,37 @@ class InstallTests(unittest.TestCase):
         receipt = self.run_install()
         self.assertEqual((self.project / RECHECK).read_bytes(), b"recheck runner")
         self.assertIn(RECHECK.as_posix(), receipt["files"])
+
+    def test_installs_only_the_subtitle_entrypoints_into_new_directories(self):
+        for path in SUBTITLE_ENTRYPOINTS:
+            self.assertFalse((self.project / path.parent).exists())
+        receipt = self.run_install()
+        for path, contents in SUBTITLE_ENTRYPOINTS.items():
+            self.assertEqual((self.project / path).read_bytes(), contents)
+            self.assertEqual(receipt["files"][path.as_posix()], {
+                "beforeSha256": None,
+                "installedSha256": installer.sha256(contents),
+            })
+        self.assertFalse((self.project / ".opencode/commands/unrelated.md").exists())
+
+    def test_refuses_to_replace_a_conflicting_subtitle_command(self):
+        command = self.project / SUBTITLE_COMMAND
+        self.write(command, b"custom subtitle command\n")
+        with self.assertRaisesRegex(installer.InstallError, "already exists"):
+            self.run_install()
+        self.assertEqual(command.read_bytes(), b"custom subtitle command\n")
+        self.assertFalse((self.project / SUBTITLE_SKILL.parent).exists())
+        self.assertFalse(self.backup.exists())
+
+    def test_keeps_identical_subtitle_entrypoints_without_rewriting_them(self):
+        for path, contents in SUBTITLE_ENTRYPOINTS.items():
+            self.write(self.project / path, contents)
+        with patch.object(installer, "atomic_change", wraps=installer.atomic_change) as change:
+            self.run_install()
+        changed_paths = {call.args[0] for call in change.call_args_list}
+        for path, contents in SUBTITLE_ENTRYPOINTS.items():
+            self.assertNotIn(self.project / path, changed_paths)
+            self.assertEqual((self.project / path).read_bytes(), contents)
 
     def test_requires_expected_config_preimage_before_touching_anything(self):
         with self.assertRaisesRegex(installer.InstallError, "expected preimage"):
@@ -172,6 +212,8 @@ class InstallTests(unittest.TestCase):
         for path in installer.DOCUMENTS:
             self.assertEqual((self.project / path).read_bytes(), b"old\r\n")
         self.assertFalse((self.project / RECHECK).exists())
+        for path in SUBTITLE_ENTRYPOINTS:
+            self.assertFalse((self.project / path.parent).exists())
         self.assertTrue((self.backup / "preflight.json").exists())
         self.assertFalse((self.backup / "install-receipt.json").exists())
 
