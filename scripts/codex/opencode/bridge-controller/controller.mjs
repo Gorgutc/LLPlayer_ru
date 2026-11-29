@@ -49,7 +49,11 @@ function makeWorkflowId(sessionId, compute, paths, purpose, detectAsrOmissions) 
 
 function reason(error, fallback) {
   const code = typeof error?.code === 'string' && /^[a-z][a-z_0-9]{1,63}$/.test(error.code) ? error.code : fallback;
-  return { code, message: typeof error?.message === 'string' ? error.message.slice(0, 320) : 'Operation requires attention' };
+  return {
+    code,
+    message: typeof error?.message === 'string' ? error.message.slice(0, 320) : 'Operation requires attention',
+    ...(error?.retryable === true ? { retryable: true } : {}),
+  };
 }
 
 function summary(workflow) {
@@ -172,6 +176,7 @@ export function createBridgeController({
         workflow.recognized = true;
       }
       workflow.error = undefined;
+      workflow.status = summary(workflow).status;
     } catch (error) {
       workflow.status = 'blocked';
       workflow.error = reason(error, 'route_blocked');

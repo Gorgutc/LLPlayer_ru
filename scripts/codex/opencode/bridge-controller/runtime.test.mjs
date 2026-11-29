@@ -3,7 +3,33 @@ import { mkdtemp, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createMediaAccess } from './runtime.mjs';
+import { createBrokerStatus, createMediaAccess } from './runtime.mjs';
+
+test('status reports only a matching in-progress GPU lease as pending and surfaces a broker 404', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'llplayer-broker-status-'));
+  const keyPath = join(root, 'key');
+  await writeFile(keyPath, 'fixture-broker-credential');
+  t.after(async () => { await unlink(keyPath); await rmdir(root); });
+  const binding = { batchId: 'batch', sessionId: 'ses_fixture', provider: 'strata',
+    model: 'fixture-model', expectedPlanDigest: 'fixture-digest' };
+  const requests = [];
+  const state = { mode: 'llplayer-whisper-v1', jobId: binding.batchId, ownerSessionId: binding.sessionId,
+    expectedModelKey: binding.model, canonicalRole: 'fixture-role', planDigest: binding.expectedPlanDigest, phase: 'RUNNING' };
+  let response = new Response(JSON.stringify({ externalGpu: state }));
+  const status = createBrokerStatus({
+    keyPath, whisperRoutes: { strata: { role: 'fixture-role', model: binding.model } },
+    async fetchImpl(url, options) {
+      requests.push({ url: new URL(url), options });
+      return response;
+    },
+  });
+  assert.equal(await status(binding), null);
+  response = new Response(null, { status: 404 });
+  await assert.rejects(status(binding), { code: 'gpu_admission_unconfirmed', retryable: true });
+  assert.ok(requests.every(request => request.url.pathname === '/admin/external-gpu/whisper-status' &&
+    request.url.searchParams.get('jobId') === binding.batchId &&
+    request.url.searchParams.get('ownerSessionId') === binding.sessionId && request.options.body === undefined));
+});
 
 test('probes source duration for review edits while retaining streams without duration', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'llplayer-review-media-')));

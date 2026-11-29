@@ -26,7 +26,17 @@ const knownFailure = file => file?.status === 'failed' && /^[a-z][a-z0-9_]{0,63}
   (isOwnedJob(file) || file.jobId == null && file.revision == null) && file.draftRevision == null && file.cueCount == null;
 const emptyDraft = file => file?.status === 'awaitingTranslation' && isOwnedJob(file) &&
   file.cueCount === 0 && file.reasonCode === 'no_text_cues';
+const interruptedJob = file => ['cancelled', 'interrupted'].includes(file?.status) && isOwnedJob(file) &&
+  file.documentId == null && file.draftRevision == null && file.cueCount == null;
 const ownsRow = (file, attested) => rowKeys.every(key => file?.[key] === attested?.[key]);
+const unfinishedFile = mediaPath => ({
+  mediaPath,
+  error: {
+    code: 'gpu_recognition_not_completed',
+    message: 'The GPU batch ended before recognition finished for this source. Retry this source separately.',
+    retryable: true,
+  },
+});
 
 function requestId(batchId, index) {
   const bytes = createHash('sha256').update('llplayer.whisper.recognition:' + batchId + ':' + index).digest().subarray(0, 16);
@@ -63,19 +73,25 @@ function planMatches(plan, { workflowId, detectAsrOmissions }, expected) {
 
 function verifyTerminal(settlement, journal, state) {
   if (!settlement || settlement.batchId !== state.batchId || settlement.sessionId !== state.sessionId ||
-    !['success', 'failed'].includes(settlement.status) || typeof settlement.leaseId !== 'string' || !settlement.leaseId ||
+    !['success', 'failed', 'cancelled'].includes(settlement.status) ||
+    typeof settlement.leaseId !== 'string' || !settlement.leaseId ||
     settlement.cleanup?.verified !== true || settlement.cleanup.engine !== 'llplayer-whisper' ||
     settlement.cleanup.nativeFree !== true || settlement.cleanup.drainVerified !== true ||
     settlement.restore?.verified !== true || settlement.restore.modelKey !== state.model)
     throw unsettled('GPU cleanup, worker drain, and exact model restore are unconfirmed.');
   const expected = state.plan.files;
+  const cancelled = settlement.status === 'cancelled';
+  const workerError = typeof journal?.error === 'string' && journal.error.length > 0;
+  const interrupted = cancelled || settlement.status === 'failed' && workerError;
   if (journal?.schema !== 1 || journal.instanceId !== state.binding.instanceId ||
-    journal.phase !== 'terminal' || journal.cancelRequested !== false || journal.error != null || journal.pending !== null ||
+    journal.phase !== 'terminal' || journal.cancelRequested !== cancelled || journal.pending !== null ||
+    journal.error != null && (!interrupted || !workerError) ||
     journal.identity?.batchId !== state.batchId || journal.identity.ownerSessionId !== state.sessionId ||
     journal.identity.planDigest !== state.planDigest || journal.identity.leaseId !== settlement.leaseId ||
-    !Array.isArray(settlement.files) || settlement.files.length !== expected.length ||
-    !Array.isArray(journal.files) || journal.files.length !== expected.length)
-    throw unsettled('The dedicated worker did not attest every approved source for this GPU batch.');
+    !Array.isArray(settlement.files) || !Array.isArray(journal.files) ||
+    journal.files.length !== settlement.files.length || settlement.files.length > expected.length ||
+    !interrupted && settlement.files.length !== expected.length)
+    throw unsettled('The dedicated worker did not attest the outcomes for this GPU batch.');
   let readyCount = 0;
   const seenJobs = new Set();
   for (const [index, file] of settlement.files.entries()) {
@@ -84,11 +100,11 @@ function verifyTerminal(settlement, journal, state) {
       !ownsRow(file, journal.files[index]) || file.jobId != null && (!uuid.test(file.jobId) || seenJobs.has(file.jobId.toLowerCase())))
       throw unsettled('A GPU file outcome has an ambiguous job or source identity.');
     if (isReady(file)) readyCount++;
-    else if (!knownFailure(file) && !emptyDraft(file))
+    else if (!knownFailure(file) && !emptyDraft(file) && !interruptedJob(file))
       throw unsettled('A GPU file outcome is not a verified isolated failure or ready draft.');
     if (file.jobId) seenJobs.add(file.jobId.toLowerCase());
   }
-  if ((settlement.status === 'success') !== (readyCount === expected.length))
+  if (!interrupted && (settlement.status === 'success') !== (readyCount === expected.length))
     throw unsettled('The GPU batch status differs from its verified file outcomes.');
 }
 
@@ -183,12 +199,25 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       try {
         settlement = firstAttempt ? await broker.run(brokerBinding) : await broker.status(brokerBinding);
         if (settlement) journal = await readBrokerJournal(brokerBinding);
-      } catch {
+      } catch (cause) {
+        if (!firstAttempt && cause?.code === 'gpu_admission_unconfirmed') throw cause;
         throw unsettled('The original GPU batch could not be read back. Keep its saved admission and inspect it before retry.');
       }
+      if (!firstAttempt && settlement === null) return {
+        pending: true,
+        error: {
+          code: 'gpu_settlement_pending',
+          message: 'The original GPU batch has no terminal receipt yet. Check the same workflow status again.',
+          retryable: true,
+        },
+      };
       verifyTerminal(settlement, journal, state);
       const outcomes = [];
       for (const file of settlement.files) {
+        if (interruptedJob(file)) {
+          outcomes.push(unfinishedFile(file.mediaPath));
+          continue;
+        }
         if (!isReady(file)) {
           outcomes.push({ mediaPath: file.mediaPath, error: {
             code: file.reasonCode,
@@ -219,6 +248,8 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
           },
         });
       }
+      // The worker runs approved sources in order. After verified interruption only the attested prefix is usable.
+      for (const file of files.slice(settlement.files.length)) outcomes.push(unfinishedFile(file.mediaPath));
       await save({ ...state, phase: 'settled', terminalFiles: settlement.files });
       return { files: outcomes, cleanup: settlement.cleanup, restore: settlement.restore };
     },

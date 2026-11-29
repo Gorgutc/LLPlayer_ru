@@ -66,6 +66,43 @@ test('CPU and GPU choices are explicit and a repeated start retains the same wor
   assert.equal(Object.hasOwn(cpu.files[0], 'jobId'), false);
 });
 
+test('a recovered GPU workflow keeps ready pages usable and singles out the sources that need another run', async t => {
+  let calls = 0;
+  const f = await fixture(t, { routes: { gpu: { async recognize(workflow) {
+    calls++;
+    if (calls === 1) throw Object.assign(Error('The broker result was not available'), { code: 'gpu_settlement_unconfirmed' });
+    if (calls === 2) return { pending: true, error: { code: 'gpu_settlement_pending', message: 'Still working' } };
+    return { files: [
+      { mediaPath: workflow.files[0].mediaPath, draft: {
+        mediaPath: workflow.files[0].mediaPath, targetLanguage: 'ru',
+        jobId: '03818416-0834-4d06-9db7-6aad30f9ecfc',
+        documentId: '22d381db-167b-413f-b1d7-4db9836dce20', revision: 'a'.repeat(64),
+        totalCount: source.length, sourceCues: source,
+      } },
+      { mediaPath: workflow.files[1].mediaPath, error: {
+        code: 'gpu_recognition_not_completed', message: 'Run this source separately', retryable: true,
+      } },
+    ] };
+  } } } });
+  const mediaPaths = ['S:/course/lesson.mp4', 'S:/course/next.mp4'];
+  const blocked = await f.create().start({ ...request('gpu'), mediaPaths }, owner);
+  assert.equal(blocked.status, 'blocked');
+  const waiting = await f.create().status({ workflowId: blocked.workflowId }, owner);
+  assert.equal(waiting.status, 'recognizing');
+  const ready = await f.create().status({ workflowId: waiting.workflowId }, owner);
+  assert.equal(ready.status, 'awaitingTranslation');
+  assert.equal(ready.error, undefined);
+  assert.equal(ready.files[0].status, 'awaitingTranslation');
+  assert.equal(ready.files[1].status, 'needsReview');
+  assert.equal(ready.files[1].error.retryable, true);
+  assert.equal(ready.files[1].draftId, undefined);
+  const page = await f.create().read({ workflowId: ready.workflowId, draftId: ready.files[0].draftId, offset: 0 }, owner);
+  assert.equal(page.cues.length, 2);
+  assert.equal((await f.store.read(ready.workflowId)).status, 'awaitingTranslation');
+  assert.deepEqual(await f.create().status({ workflowId: ready.workflowId }, owner), ready);
+  assert.equal(calls, 3);
+});
+
 test('start rejects drive-relative and malformed media before contacting a route', async t => {
   const f = await fixture(t);
   const paths = process.platform === 'win32'
