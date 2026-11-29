@@ -1,0 +1,366 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { createGpuProvision } from './gpu-provision.mjs';
+
+const batchId = '7aaabbed-cdef-4abc-8aba-aabbccdd0000';
+const otherBatch = '7aaabbed-cdef-4abc-8aba-aabbccdd0001';
+const requestId = '7aaabbed-cdef-4abc-8aba-aabbccdd0002';
+const instanceId = '7aaabbed-cdef-4abc-8aba-aabbccdd0003';
+const otherInstance = '7aaabbed-cdef-4abc-8aba-aabbccdd0004';
+const owner = 'LLPlayer.Avalonia.DesktopTest';
+const sha = value => createHash('sha256').update(value).digest('hex');
+const writeJson = (file, value) => writeFile(file, JSON.stringify(value));
+
+async function fixture(testContext) {
+  const temporary = await realpath(tmpdir());
+  const prefix = 'llplayer-bridge-gpu-provision-';
+  const root = await realpath(await mkdtemp(join(temporary, prefix)));
+  testContext.after(async () => {
+    assert.equal(dirname(root), temporary);
+    assert.ok(basename(root).startsWith(prefix));
+    assert.equal(await realpath(root), root);
+    await rm(root, { recursive: true });
+  });
+  const desktop = join(root, 'desktop');
+  const buildId = 'provision-test-build';
+  const sourceCommit = '1'.repeat(40);
+  const build = join(desktop, 'builds', buildId);
+  const payloadPath = join(build, 'payload');
+  const receiptPath = join(build, 'receipt.json');
+  const desktopPointer = join(desktop, 'current.json');
+  const configDirectory = join(root, 'config');
+  const stateRoot = join(root, 'state');
+  const stateDirectory = join(stateRoot, 'BrokerWorkerState');
+  const discovery = join(stateDirectory, 'BrokerControl', 'host.json');
+  const plans = join(root, 'plans');
+  const batches = join(root, 'batches');
+  const registryDir = join(root, 'registry');
+  const settingsFile = join(root, 'broker.json');
+  const mediaPath = join(root, 'course one.mp4');
+  const source = 'exact source bytes';
+  for (const directory of [join(payloadPath, 'FFmpeg'), join(discovery, '..'), configDirectory, plans, batches, registryDir])
+    await mkdir(directory, { recursive: true });
+  const binarySource = 'broker-only worker executable';
+  const executable = join(payloadPath, 'LLPlayer.ControlHost.exe');
+  const dll = join(payloadPath, 'LLPlayer.ControlHost.dll');
+  await writeFile(executable, binarySource);
+  await writeFile(dll, binarySource);
+  const receipt = { schema: 2, owner, buildId, sourceCommit, payloadPath, files: ['LLPlayer.ControlHost.exe', 'LLPlayer.ControlHost.dll']
+    .map(path => ({ path, sha256: sha(binarySource), bytes: Buffer.byteLength(binarySource) })) };
+  await writeJson(receiptPath, receipt);
+  await writeJson(desktopPointer, { schema: 2, owner, buildId, sourceCommit, receiptPath, workingDirectory: payloadPath,
+    receiptSha256: sha(JSON.stringify(receipt)) });
+  await writeJson(settingsFile, { controlConfigDirectory: configDirectory, controlStateDirectory: stateDirectory,
+    discoveryFile: discovery, planDirectory: plans, stateDirectory: batches });
+  const recognition = join(configDirectory, 'LLPlayer.Recognition.json');
+  await writeJson(recognition, { ASREngine: 'FasterWhisper',
+    FasterWhisper: { ExtraArguments: '--device cuda --compute_type float32' } });
+  await writeFile(mediaPath, source);
+  const files = [{ mediaPath, streamIndex: 0, sourceLanguage: 'en', sourceRevision: sha(source).toUpperCase(), requestId }];
+
+  const calls = []; const spawns = [];
+  const state = { pid: 3412, instanceId, active: false, reusedPid: null, identityReady: true, brokerBusy: false,
+    crashBeforePid: false };
+  const binding = () => ({ apiVersion: 1, profileId: 'default', instanceId: state.instanceId, processId: state.pid,
+    configDirectory, address: 'http://127.0.0.1:12321', credential: 'a'.repeat(64) });
+  let lock = Promise.resolve();
+  const withLock = (name, callback) => {
+    assert.equal(name, 'dedicated-gpu-worker');
+    const call = lock.then(callback);
+    lock = call.catch(() => {});
+    return call;
+  };
+  const options = {
+    settingsFile, desktopPointer, registryDir, withLock, startupAttempts: 2, startupTickMs: 1, wait: async () => {},
+    readBoot: async () => undefined,
+    async launch(worker) {
+      spawns.push(worker);
+      state.active = true;
+      await writeJson(discovery, binding());
+      if (state.crashBeforePid) throw new Error('spawn outcome unknown');
+      return state.pid;
+    },
+    readProcess: pid => (state.active && pid === state.pid) || pid === state.reusedPid ? 'active' : 'ended',
+    async fetchImpl(url, init) {
+      calls.push({ url, init });
+      if (url === 'http://127.0.0.1:1236/healthz')
+        return Response.json({ ok: true, blocked: false, externalGpu: { phase: state.brokerBusy ? 'RUNNING' : 'COMPLETE' } });
+      assert.match(url, /^http:\/\/127\.0\.0\.1:12321\/v1\//);
+      assert.equal(init.redirect, 'error');
+      assert.equal(init.headers.authorization, 'Bearer ' + 'a'.repeat(64));
+      if (url.endsWith('/identity')) {
+        if (!state.identityReady) return Response.json({}, { status: 409 });
+        return Response.json({ apiVersion: 1, instanceId: state.instanceId, processId: state.pid, stateDirectory });
+      }
+      return Response.json({ cueCount: 2 });
+    },
+  };
+  return { provision: () => createGpuProvision(options), state, files, calls, spawns, binding, discovery, executable, dll,
+    options, plans, registryDir, recognition, configDirectory, stateDirectory, stateRoot };
+}
+
+const prepare = (fixture, id = batchId) => fixture.provision().prepare({ batchId: id, targetLanguage: 'ru', files: fixture.files });
+
+async function pinRelocatedWorker(f) {
+  const desktop = JSON.parse(await readFile(f.options.desktopPointer, 'utf8'));
+  const receipt = JSON.parse(await readFile(desktop.receiptPath, 'utf8'));
+  const receiptPath = join(dirname(f.executable), '..', 'source-receipt.json');
+  receipt.payloadPath = join(dirname(f.options.desktopPointer), 'retired-build', 'payload');
+  await writeJson(receiptPath, receipt);
+  await unlink(f.options.desktopPointer);
+  f.options.workerReceipt = { path: receiptPath, sha256: sha(JSON.stringify(receipt)) };
+}
+
+test('cold provision uses a separately pinned worker without the Desktop pointer', async t => {
+  const f = await fixture(t);
+  await pinRelocatedWorker(f);
+  await prepare(f);
+  assert.equal(f.spawns.length, 1);
+  assert.equal(f.spawns[0].executable, f.executable);
+});
+
+test('a changed dedicated receipt fails before spawning or writing a worker registry', async t => {
+  const f = await fixture(t);
+  await pinRelocatedWorker(f);
+  f.options.workerReceipt.sha256 = '0'.repeat(64);
+  await assert.rejects(prepare(f), /dedicated ControlHost receipt changed/);
+  assert.equal(f.spawns.length, 0);
+  await assert.rejects(readFile(join(f.registryDir, 'dedicated-gpu-worker.json')), { code: 'ENOENT' });
+});
+
+test('the pinned lane restarts a dead worker with its own stale discovery', async t => {
+  const f = await fixture(t);
+  await pinRelocatedWorker(f);
+  await prepare(f);
+  f.state.active = false;
+  f.state.pid += 1;
+  f.state.instanceId = otherInstance;
+  const next = await prepare(f, otherBatch);
+  assert.equal(f.spawns.length, 2);
+  assert.equal(next.binding.instanceId, otherInstance);
+});
+
+test('the pinned lane leaves mismatched stale discovery untouched', async t => {
+  const f = await fixture(t);
+  await pinRelocatedWorker(f);
+  await prepare(f);
+  f.state.active = false;
+  await writeJson(f.discovery, { ...f.binding(), instanceId: otherInstance });
+  const foreign = await readFile(f.discovery);
+  await assert.rejects(prepare(f, otherBatch), /ended worker still has dedicated discovery/);
+  assert.equal(f.spawns.length, 1);
+  assert.deepEqual(await readFile(f.discovery), foreign);
+});
+
+test('the pinned lane recovers when the recorded PID has been reused by an unrelated executable', async t => {
+  const f = await fixture(t);
+  await pinRelocatedWorker(f);
+  const earlier = await prepare(f);
+  const oldPid = earlier.binding.processId;
+  f.state.reusedPid = oldPid;
+  f.state.pid++;
+  f.state.instanceId = otherInstance;
+  const observed = [];
+  f.options.readProcessImage = async pid => {
+    observed.push(pid);
+    return join(f.stateRoot, 'unrelated-process.exe');
+  };
+  const next = await prepare(f, otherBatch);
+  assert.deepEqual(observed, [oldPid]);
+  assert.equal(next.binding.processId, f.state.pid);
+  assert.equal(next.binding.instanceId, otherInstance);
+  assert.equal(f.spawns.length, 2);
+  await assert.rejects(f.provision().connect(earlier.binding), /identity.*changed/i);
+  assert.equal(f.spawns.length, 2);
+});
+
+test('a reused PID never authorizes replacement of a foreign discovery descriptor', async t => {
+  const f = await fixture(t);
+  await pinRelocatedWorker(f);
+  const earlier = await prepare(f);
+  const registry = join(f.registryDir, 'dedicated-gpu-worker.json');
+  const before = await readFile(registry);
+  f.state.reusedPid = earlier.binding.processId;
+  f.state.pid++;
+  f.state.instanceId = otherInstance;
+  await writeJson(f.discovery, f.binding());
+  f.options.readProcessImage = async () => join(f.stateRoot, 'unrelated-process.exe');
+  const foreign = await readFile(f.discovery);
+  await assert.rejects(prepare(f, otherBatch), /identity.*changed|inspect the owner/i);
+  assert.deepEqual(await readFile(f.discovery), foreign);
+  assert.deepEqual(await readFile(registry), before);
+  assert.equal(f.spawns.length, 1);
+});
+
+test('Windows proves a recycled PID using the actual executable image of an unrelated child',
+  { skip: process.platform !== 'win32' }, async t => {
+    const f = await fixture(t);
+    await pinRelocatedWorker(f);
+    const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { windowsHide: true, stdio: 'ignore' });
+    const exited = once(unrelated, 'exit');
+    t.after(async () => {
+      if (unrelated.exitCode === null && unrelated.signalCode === null) unrelated.kill();
+      await exited;
+    });
+    await once(unrelated, 'spawn');
+    f.state.pid = unrelated.pid;
+    const before = await prepare(f);
+    f.state.reusedPid = before.binding.processId;
+    f.state.pid++;
+    f.state.instanceId = otherInstance;
+    const next = await prepare(f, otherBatch);
+    assert.equal(next.binding.instanceId, otherInstance);
+    assert.equal(unrelated.exitCode, null);
+  });
+
+test('the pinned lane fails closed while the worker image is unknown or still a ControlHost', async t => {
+  const f = await fixture(t);
+  await pinRelocatedWorker(f);
+  await prepare(f);
+  const registry = join(f.registryDir, 'dedicated-gpu-worker.json');
+  const before = await readFile(registry);
+  f.state.identityReady = false;
+  for (const image of [undefined, 'controlhost.exe', f.executable, join(f.stateRoot, 'LLPlayer.ControlHost.exe')]) {
+    f.options.readProcessImage = async () => image;
+    await assert.rejects(prepare(f, otherBatch), /local GPU service/);
+    assert.deepEqual(await readFile(registry), before);
+  }
+  assert.equal(f.spawns.length, 1);
+});
+
+test('provision persists an exact immutable plan and reuses one attested dedicated host across callers', async t => {
+  const f = await fixture(t);
+  const [first, second] = await Promise.all([prepare(f), prepare(f, otherBatch)]);
+  assert.equal(f.spawns.length, 1);
+  assert.deepEqual(f.spawns[0].args, ['--broker-serve', '--config-dir', f.configDirectory, '--state-dir', f.stateRoot]);
+  assert.equal(f.spawns[0].executable, f.executable);
+  assert.equal(first.binding.instanceId, instanceId);
+  assert.deepEqual(first.binding, second.binding);
+  assert.equal(first.binding.credential, undefined);
+  assert.deepEqual(first.plan, { schema: 1, batchId, targetLanguage: 'ru', files: f.files });
+  const actual = await readFile(join(f.plans, batchId + '.json'));
+  assert.equal(first.planSha256, sha(actual));
+  assert.equal(first.planDigest, sha(JSON.stringify(first.plan)));
+  assert.deepEqual(await prepare(f), first);
+  const request = await f.provision().connect(first.binding);
+  assert.deepEqual(await request('/v1/jobs/' + requestId + '?profileId=default'), { cueCount: 2 });
+  await assert.rejects(request('/v1/stop', {}), /outside/i);
+});
+
+test('provision stores Boolean omission intent in the immutable v2 plan and allows owned suggestion reads', async t => {
+  const f = await fixture(t);
+  const provisioning = f.provision();
+  const base = { batchId, targetLanguage: 'ru', files: f.files };
+  const prepared = await provisioning.prepare({ ...base, detectAsrOmissions: false });
+  assert.deepEqual(prepared.plan, { schema: 2, batchId, targetLanguage: 'ru', detectAsrOmissions: false, files: f.files });
+  assert.equal(prepared.planDigest, sha(JSON.stringify(prepared.plan)));
+  await assert.rejects(provisioning.prepare({ ...base, detectAsrOmissions: true }), /immutable Whisper plan differs/);
+  await assert.rejects(provisioning.prepare({ ...base, detectAsrOmissions: 'false' }), /boolean/);
+  const request = await provisioning.connect(prepared.binding);
+  const body = { operationId: 'recognition.omissions.read', scope: { profileId: 'default' },
+    arguments: { jobId: requestId, offset: 0, limit: 1 } };
+  await request('/v1/operations', body);
+  await assert.rejects(request('/v1/operations', { ...body, scope: { profileId: 'foreign' } }), /outside/);
+});
+
+test('prepares no host for a changed source or a modified Desktop payload', async t => {
+  const f = await fixture(t);
+  const original = await readFile(f.files[0].mediaPath);
+  await writeFile(f.files[0].mediaPath, 'changed media');
+  await assert.rejects(prepare(f), /source.*changed/i);
+  assert.equal(f.spawns.length, 0);
+  await writeFile(f.files[0].mediaPath, original);
+  await writeFile(f.dll, 'different host dependency');
+  await assert.rejects(prepare(f), /Desktop.*payload/i);
+  assert.equal(f.spawns.length, 0);
+});
+
+test('a conflicting plan never gets replaced or sends another launch', async t => {
+  const f = await fixture(t);
+  const plan = join(f.plans, batchId + '.json');
+  await writeFile(plan, '{"wrong":"owner"}');
+  await assert.rejects(prepare(f), /immutable.*plan/i);
+  assert.equal(f.spawns.length, 0);
+  assert.equal(await readFile(plan, 'utf8'), '{"wrong":"owner"}');
+});
+
+test('no registry means existing dedicated discovery is foreign, even if its address is local', async t => {
+  const f = await fixture(t);
+  await writeJson(f.discovery, f.binding());
+  await assert.rejects(prepare(f), /discovery.*controller/i);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.spawns.length, 0);
+});
+
+test('an established launch resumes with its persisted PID and never replaces a substituted binding', async t => {
+  const f = await fixture(t);
+  f.state.identityReady = false;
+  await assert.rejects(prepare(f), /identity.*available/i);
+  f.state.identityReady = true;
+  const resumed = await prepare(f);
+  assert.equal(resumed.binding.processId, f.state.pid);
+  f.state.instanceId = otherInstance;
+  await writeJson(f.discovery, f.binding());
+  await assert.rejects(f.provision().connect(resumed.binding), /identity.*changed/i);
+  assert.equal(f.spawns.length, 1);
+});
+
+test('an ambiguous launch never launches again; replacement after known exit requires the broker settled', async t => {
+  const f = await fixture(t);
+  f.state.crashBeforePid = true;
+  await assert.rejects(prepare(f), /spawn outcome unknown/);
+  f.state.crashBeforePid = false;
+  await assert.rejects(prepare(f), /launch.*unconfirmed/i);
+  assert.equal(f.spawns.length, 1);
+
+  const g = await fixture(t);
+  const previous = await prepare(g);
+  g.state.active = false;
+  await unlink(g.discovery);
+  g.state.brokerBusy = true;
+  await assert.rejects(prepare(g, otherBatch), /broker.*settled/i);
+  assert.equal(g.spawns.length, 1);
+  g.state.brokerBusy = false;
+  g.state.pid++;
+  g.state.instanceId = otherInstance;
+  const next = await prepare(g, otherBatch);
+  assert.equal(next.binding.instanceId, otherInstance);
+  await assert.rejects(g.provision().connect(previous.binding), /identity.*changed/i);
+  assert.equal(g.spawns.length, 2);
+});
+
+test('an ambiguous pinned launch can restart only after a confirmed newer Windows boot and no discovery', async t => {
+  const f = await fixture(t);
+  await pinRelocatedWorker(f);
+  let boot = { bootId: 10, bootTimeUtc: '2026-11-28T07:01:00.0000000Z' };
+  const sameBoot = boot;
+  const launch = f.options.launch;
+  f.options.readBoot = async () => boot;
+  f.options.launch = async () => { throw Error('spawn outcome unknown'); };
+  await assert.rejects(prepare(f), /spawn outcome unknown/);
+  const registry = join(f.registryDir, 'dedicated-gpu-worker.json');
+  const before = await readFile(registry);
+  assert.deepEqual(JSON.parse(before).bootIdentity, sameBoot);
+
+  f.options.launch = launch;
+  for (const incomplete of [undefined, sameBoot, { ...sameBoot, bootId: 11 }, { ...sameBoot,
+    bootTimeUtc: '2026-11-28T07:31:00.0000000Z' }]) {
+    boot = incomplete;
+    await assert.rejects(prepare(f), /launch.*unconfirmed/i);
+    assert.deepEqual(await readFile(registry), before);
+  }
+  boot = { bootId: 11, bootTimeUtc: '2026-11-28T07:31:00.0000000Z' };
+  await writeJson(f.discovery, f.binding());
+  await assert.rejects(prepare(f), /launch.*unconfirmed/i);
+  assert.deepEqual(await readFile(registry), before);
+  await unlink(f.discovery);
+  assert.equal((await prepare(f)).binding.instanceId, instanceId);
+  assert.equal(f.spawns.length, 1);
+  assert.deepEqual(JSON.parse(await readFile(registry)).bootIdentity, boot);
+});

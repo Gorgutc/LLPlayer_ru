@@ -1,0 +1,286 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { resolve } from 'node:path';
+import { test } from 'node:test';
+import { createGpuDraftConnector, createGpuRoute } from './gpu-route.mjs';
+
+const id = number => 'ec40ed86-4f8c-41be-869e-' + String(number).padStart(12, '0');
+const sessionId = 'ses_gpucontroller';
+const localRoute = { sessionId, provider: 'strata', model: 'qwen3.8-flash-next-unsloth-ud-q4_k_xl' };
+const mediaPath = name => 'C:/course/' + name + '.mp4';
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const sourceRevision = 'a'.repeat(64);
+const draftRevision = 'b'.repeat(64);
+
+const omissionSummary = enabled => ({ enabled, status: enabled ? 'analyzed' : 'disabled',
+  totalCount: enabled ? 1 : 0, applied: enabled });
+
+function fixture({ detectAsrOmissions } = {}) {
+  const workflow = {
+    workflowId: id(1), sessionId, compute: 'gpu', targetLanguage: 'ru', routeState: null,
+    ...(detectAsrOmissions === undefined ? {} : { detectAsrOmissions }),
+    files: ['first', 'second'].map(name => ({ mediaPath: mediaPath(name), streamIndex: 1, sourceLanguage: 'en', sourceRevision })),
+  };
+  const context = { nativeRoute: localRoute, verifyRequestedModel: async () => {} };
+  const runtimeFiles = workflow.files.map(({ mediaPath, streamIndex, sourceLanguage, sourceRevision }, index) => {
+    const bytes = createHash('sha256').update('llplayer.whisper.recognition:' + workflow.workflowId + ':' + index).digest().subarray(0, 16);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = bytes.toString('hex');
+    const requestId = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+    return { mediaPath, streamIndex, sourceLanguage, sourceRevision, requestId };
+  });
+  const plan = {
+    schema: detectAsrOmissions === undefined ? 1 : 2, batchId: workflow.workflowId, targetLanguage: 'ru',
+    ...(detectAsrOmissions === undefined ? {} : { detectAsrOmissions }),
+    files: runtimeFiles,
+  };
+  const rows = plan.files.map(({ mediaPath, requestId }, index) => ({
+    mediaPath, requestId, jobId: id(index + 20), documentId: id(index + 30), revision: 1,
+    status: 'awaitingTranslation', draftRevision, cueCount: 1,
+  }));
+  const instanceId = id(2);
+  const settlement = {
+    batchId: workflow.workflowId, sessionId, status: 'success', leaseId: 'fixture-lease', files: rows,
+    cleanup: { verified: true, engine: 'llplayer-whisper', nativeFree: true, drainVerified: true },
+    restore: { verified: true, modelKey: localRoute.model },
+  };
+  const journal = {
+    schema: 1, instanceId, phase: 'terminal', cancelRequested: false, pending: null, files: structuredClone(rows),
+    identity: { batchId: workflow.workflowId, ownerSessionId: sessionId, planDigest: digest(plan), leaseId: settlement.leaseId },
+  };
+  const calls = [];
+  const options = {
+    resolveLocalRoute: ctx => ctx.nativeRoute,
+    async provision(details) {
+      calls.push('provision');
+      assert.deepEqual(details.files, plan.files);
+      assert.equal(details.detectAsrOmissions, detectAsrOmissions);
+      return { binding: { instanceId }, plan };
+    },
+    broker: {
+      async run(args) {
+        calls.push('run');
+        assert.ok(workflow.routeState, 'persist the admission before touching the broker');
+        assert.equal(args.batchId, workflow.workflowId);
+        assert.equal(args.sessionId, sessionId);
+        assert.equal(args.expectedPlanDigest, digest(plan));
+        return settlement;
+      },
+      async status() { calls.push('status'); return settlement; },
+    },
+    async readBrokerJournal() { calls.push('readBrokerJournal'); return journal; },
+    async connectDraft({ binding: { instanceId: actual }, file }) {
+      calls.push('connectDraft');
+      assert.equal(actual, instanceId);
+      return {
+        async getJob(jobId, options) {
+          calls.push('getJob');
+          assert.equal(jobId, file.jobId);
+          assert.deepEqual(options, { operation: 'recognition.start' });
+          return { jobId, status: 'awaitingTranslation', value: { documentId: file.documentId,
+            revision: file.draftRevision, selectedCount: file.cueCount, omissionDetection: omissionSummary(detectAsrOmissions) } };
+        },
+        async readOmissions(options, expected) {
+          assert.equal(expected, detectAsrOmissions);
+          return { ...options, candidates: ['proposal'] };
+        },
+        async readDraft(ref) {
+          assert.deepEqual(ref, { jobId: file.jobId, revision: file.draftRevision });
+          return {
+            documentId: file.documentId, revision: file.draftRevision, totalCount: file.cueCount, targetLanguage: 'ru',
+            cues: [{ cueId: id(40), start: '00:00:01', end: '00:00:02', text: 'Sample source cue.' }],
+          };
+        },
+      };
+    },
+  };
+  async function save(value) {
+    calls.push('save');
+    workflow.routeState = structuredClone(value);
+  }
+  return { workflow, context, plan, settlement, journal, options, save, calls };
+}
+
+test('saves one plan before dispatch and binds each ready cue document to the dedicated host', async () => {
+  const f = fixture();
+  const route = createGpuRoute(f.options);
+  const result = await route.recognize(f.workflow, f.save, f.context);
+  assert.deepEqual(f.calls.slice(0, 3), ['provision', 'save', 'run']);
+  assert.equal(f.calls.filter(call => call === 'run').length, 1);
+  assert.deepEqual(result.files.map(file => file.draft.totalCount), [1, 1]);
+  assert.ok(await route.clientFor(result.files[0], f.workflow, f.context));
+  const impostor = structuredClone(result.files[0]);
+  impostor.draft.jobId = id(999);
+  await assert.rejects(route.clientFor(impostor, f.workflow, f.context), /owned|binding/i);
+});
+
+test('GPU keeps ASR intent in its exact durable v2 plan and exposes the owned suggestion page separately', async () => {
+  for (const enabled of [true, false]) {
+    const f = fixture({ detectAsrOmissions: enabled });
+    const route = createGpuRoute(f.options);
+    const result = await route.recognize(f.workflow, f.save, f.context);
+    assert.equal(f.workflow.routeState.plan.schema, 2);
+    assert.equal(f.workflow.routeState.plan.detectAsrOmissions, enabled);
+    assert.equal(f.workflow.routeState.planDigest, digest(f.plan));
+    assert.equal(result.files[0].draft.sourceCues.length, 1);
+    assert.deepEqual(result.files[0].omissionDetection, { ...omissionSummary(enabled), mode: enabled ? 'full' : 'off' });
+    const page = await route.readOmissions(result.files[0], f.workflow, f.context, { offset: 0, limit: 1 });
+    assert.deepEqual(page.candidates, ['proposal']);
+    await assert.rejects(route.clientFor(result.files[0], { ...f.workflow, detectAsrOmissions: !enabled }, f.context),
+      { code: 'gpu_settlement_unconfirmed' });
+  }
+});
+
+test('after an ambiguous admission, recovery uses exact status and never starts a second GPU lease', async () => {
+  const f = fixture();
+  f.options.broker.run = async () => { f.calls.push('run'); throw Error('connection lost'); };
+  const route = createGpuRoute(f.options);
+  await assert.rejects(route.recognize(f.workflow, f.save, f.context), { code: 'gpu_settlement_unconfirmed' });
+  const result = await route.recognize(f.workflow, f.save, { ...f.context, verifyRequestedModel: async () => {
+    assert.fail('Recovery must not re-admit the saved GPU batch.');
+  } });
+  assert.deepEqual(result.files.map(file => file.draft.jobId), [id(20), id(21)]);
+  assert.equal(f.calls.filter(x => x === 'run').length, 1);
+  assert.equal(f.calls.filter(x => x === 'status').length, 1);
+});
+
+test('an isolated file failure preserves a ready sibling only with fully verified terminal proofs', async () => {
+  const f = fixture();
+  const failed = {
+    requestId: f.plan.files[1].requestId, mediaPath: f.plan.files[1].mediaPath,
+    jobId: id(21), revision: 2, status: 'failed', reasonCode: 'source_changed',
+  };
+  f.settlement.status = 'failed';
+  f.settlement.files[1] = failed;
+  f.journal.files[1] = failed;
+  const route = createGpuRoute(f.options);
+  const result = await route.recognize(f.workflow, f.save, f.context);
+  assert.ok(result.files[0].draft);
+  assert.equal(result.files[1].error.code, 'source_changed');
+
+  const uncertain = fixture();
+  uncertain.settlement.cleanup.drainVerified = false;
+  await assert.rejects(createGpuRoute(uncertain.options).recognize(uncertain.workflow, uncertain.save, uncertain.context),
+    { code: 'gpu_settlement_unconfirmed' });
+  assert.ok(!uncertain.calls.includes('connectDraft'));
+});
+
+test('never provisions a CUDA lease for a cloud, missing, or different owner route', async () => {
+  for (const nativeRoute of [null, { ...localRoute, provider: 'deepseek' }, { ...localRoute, sessionId: 'ses_other' }]) {
+    const f = fixture();
+    await assert.rejects(createGpuRoute(f.options).recognize(f.workflow, f.save, { ...f.context, nativeRoute }),
+      { code: 'gpu_unavailable' });
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test('dedicated transport binds job, draft revision and output and resumes a saved export ID', async () => {
+  const media = resolve('controller-fixture', 'episode.mp4');
+  const path = resolve('controller-fixture', 'episode.ru.srt');
+  const file = {
+    jobId: id(123), documentId: id(456), status: 'awaitingTranslation', revision: 1, draftRevision,
+    cueCount: 1, mediaPath: media,
+  };
+  const exportJobId = id(777);
+  const binding = { instanceId: id(88) };
+  const writes = [];
+  const gets = [];
+  const connectDraft = createGpuDraftConnector({
+    async connect(actual) {
+      assert.equal(actual, binding);
+      return async (route, body) => {
+        if (!body) {
+          gets.push(route);
+          return { jobId: exportJobId, operationId: 'export.subtitles' };
+        }
+        writes.push(body);
+        return { jobId: exportJobId, error: null };
+      };
+    },
+    createClient({ call }) { return call; },
+  });
+  const call = await connectDraft({ binding, file, exportJobId });
+  await assert.rejects(call('llplayer_job_get', { jobId: id(999) }), /owned/);
+  await assert.rejects(call('llplayer_translation_document_apply', {
+    input: { jobId: file.jobId, revision: sourceRevision },
+  }), /revision/);
+  const request = {
+    requestId: id(666), expectedRevision: 2,
+    input: { jobId: file.jobId, path, format: 'srt', text: 'translatedOnly', overwrite: false, revision: sourceRevision },
+  };
+  await assert.rejects(call('llplayer_export_subtitles', { ...request, input: { ...request.input, path: media } }), /sidecar/);
+  await assert.rejects(call('llplayer_export_subtitles', { input: request.input }), /request ID/);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(gets, []);
+  assert.equal((await call('llplayer_job_get', { jobId: exportJobId })).value.jobId, exportJobId);
+  assert.equal((await call('llplayer_export_subtitles', request)).jobId, exportJobId);
+  assert.deepEqual(writes, [{
+    requestId: request.requestId, operationId: 'export.subtitles', scope: { profileId: 'default', sessionId: null },
+    expectedRevision: 2, arguments: { ...request.input, speakerLabels: false },
+  }]);
+});
+
+
+test('dedicated transport accepts the installed queued export shape without a path or CAS', async () => {
+  const mediaPath = resolve('controller-fixture', 'queued.mp4');
+  const file = {
+    jobId: id(123), documentId: id(456), status: 'awaitingTranslation', revision: 1, draftRevision,
+    cueCount: 1, mediaPath,
+  };
+  const signal = new AbortController().signal;
+  const requests = [];
+  let connectionSignal;
+  const connectDraft = createGpuDraftConnector({
+    async connect(_binding, supplied) {
+      connectionSignal = supplied;
+      return async (route, body, requestSignal) => {
+        requests.push({ route, body, requestSignal });
+        return { jobId: id(777), error: null };
+      };
+    },
+    createClient({ call }) { return call; },
+  });
+  const call = await connectDraft({ binding: { instanceId: id(88) }, file, signal });
+  const requestId = id(666);
+  const input = { jobId: file.jobId, revision: sourceRevision, format: 'srt', text: 'translatedOnly', overwrite: false, utf8Bom: true };
+  assert.equal((await call('llplayer_export_subtitles', { requestId, input })).jobId, id(777));
+  assert.equal(connectionSignal, signal);
+  assert.deepEqual(requests, [{
+    route: '/v1/operations', requestSignal: signal,
+    body: { requestId, operationId: 'export.subtitles', scope: { profileId: 'default', sessionId: null },
+      expectedRevision: null, arguments: { ...input, path: resolve('controller-fixture', 'queued.ru.srt'), speakerLabels: false } },
+  }]);
+});
+
+test('dedicated omission transport only reads proposals for its verified recognition job', async () => {
+  const file = { jobId: id(123), documentId: id(456), status: 'awaitingTranslation', revision: 1, draftRevision,
+    cueCount: 1, mediaPath: resolve('controller-fixture', 'episode.mp4') };
+  const requests = [];
+  const connectDraft = createGpuDraftConnector({
+    async connect() {
+      return async (path, body) => {
+        requests.push({ path, body });
+        return { error: null, value: { jobId: file.jobId, omissionDetection: omissionSummary(true),
+          candidates: [{ text: 'Separate proposal.', startMs: 1200, endMs: 2300, kind: 'gap', chunkOffsetMs: 0 }],
+          nextOffset: null } };
+      };
+    },
+    createClient() { return {}; },
+  });
+  const client = await connectDraft({ binding: { instanceId: id(88) }, file });
+  const page = await client.readOmissions({ offset: 0, limit: 1 }, true);
+  assert.equal(page.jobId, file.jobId);
+  assert.equal(page.candidates[0].text, 'Separate proposal.');
+  assert.equal(requests[0].path, '/v1/operations');
+  assert.equal(requests[0].body.operationId, 'recognition.omissions.read');
+  assert.deepEqual(requests[0].body.arguments, { jobId: file.jobId, offset: 0, limit: 1 });
+});
+
+test('model mismatch prevents a new CUDA lease before provisioning or journaling', async () => {
+  const f = fixture();
+  const error = Object.assign(new Error('Wrong model'), { code: 'model_identity_mismatch' });
+  const context = { ...f.context, verifyRequestedModel: async () => { throw error; } };
+  await assert.rejects(createGpuRoute(f.options).recognize(f.workflow, f.save, context), error);
+  assert.deepEqual(f.calls, []);
+});

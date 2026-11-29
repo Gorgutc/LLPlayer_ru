@@ -1,0 +1,407 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { isAbsolute, normalize, parse } from 'node:path';
+import { createTranslationPage, resolveTranslationPage } from './translation-pages.mjs';
+import { editReview, prepareReview, requireBoundedReviewText, reviewPage, validateApprovedReview } from './review.mjs';
+import { finishReviewedSrt, publishReviewedSrt } from './review-publication.mjs';
+
+const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const sourceHash = /^[0-9a-f]{64}$/i;
+const normalPageSize = 16;
+const maxPageBytes = 12_000;
+
+function requireValue(condition, message) {
+  if (!condition) throw Error(message);
+}
+
+function owningSession(context) {
+  requireValue(typeof context?.sessionID === 'string' && /^ses_[A-Za-z0-9_]{1,128}$/.test(context.sessionID),
+    'A native OpenCode session is required');
+  return context.sessionID;
+}
+
+function outputPath(mediaPath) {
+  const source = parse(mediaPath);
+  const separator = source.dir.includes('\\') && !source.dir.includes('/') ? '\\' : '/';
+  return source.dir + (source.dir.endsWith(separator) ? '' : separator) + source.name + '.ru.srt';
+}
+
+function localAbsolutePath(path) {
+  return typeof path === 'string' && isAbsolute(path) && !/[\x00-\x1f]/.test(path) &&
+    (process.platform === 'win32' ? /^[a-z]:[\\/]/i.test(path) && !/[:*?"<>|]/.test(path.slice(2))
+      : !path.startsWith('//'));
+}
+
+function keyPath(file) {
+  const path = normalize(file);
+  return process.platform === 'win32' ? path.toLowerCase() : path;
+}
+
+function makeWorkflowId(sessionId, compute, paths, purpose, detectAsrOmissions) {
+  const identity = [sessionId, compute, paths.map(keyPath)];
+  if (purpose === 'test') identity.push(purpose);
+  if (!detectAsrOmissions) identity.push('omissions-off');
+  const hash = createHash('sha256').update(JSON.stringify(identity)).digest();
+  hash[6] = (hash[6] & 15) | 80;
+  hash[8] = (hash[8] & 63) | 128;
+  const hex = hash.subarray(0, 16).toString('hex');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
+
+function reason(error, fallback) {
+  const code = typeof error?.code === 'string' && /^[a-z][a-z_0-9]{1,63}$/.test(error.code) ? error.code : fallback;
+  return { code, message: typeof error?.message === 'string' ? error.message.slice(0, 320) : 'Operation requires attention' };
+}
+
+function summary(workflow) {
+  const files = workflow.files.map(file => ({
+    mediaPath: file.mediaPath,
+    status: !workflow.recognized && workflow.status === 'blocked' && file.status === 'recognizing'
+      ? 'blocked' : file.status,
+    ...(file.draftId ? { draftId: file.draftId, cueCount: file.draft.totalCount, nextOffset: file.nextOffset } : {}),
+    ...(file.omissionDetection ? { omissionDetection: file.omissionDetection } : {}),
+    ...(file.review ? { reviewRevision: file.review.revision, reviewCueCount: file.review.cues.length } : {}),
+    ...(file.output ? { output: file.output } : {}),
+    ...(file.error ? { error: file.error } : {}),
+  }));
+  let status = workflow.status;
+  if (workflow.recognized) {
+    if (files.some(file => file.status === 'publishing')) status = 'publishing';
+    else if (files.some(file => file.status === 'awaitingTranslation')) status = 'awaitingTranslation';
+    else if (files.some(file => file.status === 'awaitingReview')) status = 'awaitingReview';
+    else if (files.some(file => file.status === 'blocked')) status = 'blocked';
+    else if (files.some(file => file.status === 'needsReview')) status = 'needsReview';
+    else if (files.every(file => file.status === 'noSpeech')) status = 'noSpeech';
+    else status = 'completed';
+  }
+  return { workflowId: workflow.workflowId, compute: workflow.compute, purpose: workflow.purpose ?? 'legacy', status, files,
+    ...(typeof workflow.detectAsrOmissions === 'boolean' ? { detectAsrOmissions: workflow.detectAsrOmissions } : {}),
+    ...(workflow.error ? { error: workflow.error } : {}) };
+}
+
+export function createBridgeController({
+  store, routes, inspectMedia, publish, verifySource, verifyExportReceipt, checkMissingOutput,
+  publishReviewed = publishReviewedSrt, finishReviewed = finishReviewedSrt,
+}) {
+  function page(workflow, file, offset) {
+    const result = createTranslationPage({ workflowId: workflow.workflowId, draftId: file.draftId, draftJobId: file.draft.jobId,
+      documentId: file.draft.documentId, revision: file.draft.revision, cues: file.draft.sourceCues,
+      offset, pageSize: file.pageSize ?? normalPageSize, tokenKey: workflow.tokenKey });
+    const size = () => Buffer.byteLength(JSON.stringify({ ...result.view, nextOffset: result.nextOffset }));
+    const pageLimit = typeof workflow.detectAsrOmissions === 'boolean' ? maxPageBytes : maxPageBytes + 1024;
+    if (size() > pageLimit) result.view.context = { before: [], after: [] };
+    requireValue(size() <= pageLimit, 'The source cue exceeds the bounded bridge page');
+    return result;
+  }
+
+  function owned(workflow, id, context) {
+    requireValue(workflow?.workflowId === id && workflow.sessionId === owningSession(context),
+      'The requested bridge workflow is not available in this OpenCode session');
+    return workflow;
+  }
+
+  function findDraft(workflow, draftId) {
+    const file = workflow.files.find(file => file.draftId && file.draftId === draftId);
+    requireValue(file, 'The requested bridge draft is not available');
+    return file;
+  }
+
+  function reviewFor(file) {
+    return file.review ?? (file.status === 'completed' && file.output &&
+      prepareReview(file.draft, file.accepted, [file.draftId, file.output.sha256]));
+  }
+
+  async function inWorkflow(workflowId, run, context) {
+    requireValue(typeof workflowId === 'string' && idPattern.test(workflowId), 'A valid bridge workflow ID is required');
+    if (context) owned(await store.read(workflowId), workflowId, context);
+    const result = await store.withLock(workflowId, run);
+    return result?.busy ? { workflowId, status: 'busy' } : result;
+  }
+
+  async function beginOrRestore(workflow, write, context) {
+    const route = routes[workflow.compute];
+    if (!route) {
+      workflow.status = 'blocked';
+      workflow.error = { code: 'route_unavailable', message: 'The selected compute route is unavailable' };
+      await write(workflow);
+      return;
+    }
+    try {
+      const candidates = workflow.files.filter(file => file.status === 'recognizing');
+      if (candidates.length === 0) {
+        workflow.recognized = true;
+      } else {
+        const result = await route.recognize({ ...workflow, files: candidates }, async state => {
+          workflow.routeState = state;
+          await write(workflow);
+        }, context);
+        if (result.pending || result.blocked) {
+          workflow.status = result.blocked ? 'blocked' : 'recognizing';
+          workflow.error = result.error ? reason(result.error, 'route_unavailable') : undefined;
+          await write(workflow);
+          return;
+        }
+        requireValue(Array.isArray(result.files) && result.files.length === candidates.length &&
+          result.files.every((item, index) => item.mediaPath === candidates[index].mediaPath),
+        'The selected compute route returned different media');
+        const updates = result.files.map((resultFile, index) => {
+          const file = { ...candidates[index] };
+          if (resultFile.omissionDetection) file.omissionDetection = resultFile.omissionDetection;
+          const draft = resultFile.draft;
+          if (resultFile.error) {
+            Object.assign(file, { status: 'needsReview', error: reason(resultFile.error, 'recognition_failed') });
+          } else {
+            requireValue(draft?.mediaPath === file.mediaPath && draft.targetLanguage === workflow.targetLanguage &&
+              draft.totalCount === draft.sourceCues?.length && draft.totalCount > 0,
+            'The selected compute route returned an unverified subtitle draft');
+            Object.assign(file, { status: 'awaitingTranslation', draft, draftId: randomUUID(),
+              ...(resultFile.routeBinding ? { routeBinding: resultFile.routeBinding } : {}),
+              nextOffset: 0, accepted: [] });
+            const largestCue = draft.sourceCues.reduce((largest, cue) =>
+              Math.max(largest, Buffer.byteLength(JSON.stringify(cue.text)) + 224), 0);
+            file.pageSize = Math.max(1, Math.min(normalPageSize, Math.floor((maxPageBytes - 512) / largestCue) - 2));
+            if (largestCue + 512 > maxPageBytes) {
+              Object.assign(file, { status: 'needsReview', error: { code: 'source_page_too_large',
+                message: 'One source cue exceeds the model-facing page limit' } });
+            } else page(workflow, file, 0);
+          }
+          return file;
+        });
+        for (const [index, file] of updates.entries()) Object.assign(candidates[index], file);
+        if (result.cleanup) workflow.cleanup = result.cleanup;
+        if (result.restore) workflow.restore = result.restore;
+        workflow.recognized = true;
+      }
+      workflow.error = undefined;
+    } catch (error) {
+      workflow.status = 'blocked';
+      workflow.error = reason(error, 'route_blocked');
+    }
+    await write(workflow);
+  }
+
+  async function publishFile(workflow, file, write, context) {
+    let stagedOutput;
+    try {
+      const expectedPath = outputPath(file.mediaPath);
+      const review = file.review;
+      const previousSha256 = review?.previousOutputSha256;
+      let verified;
+      // A saved review has the complete SRT. Only a native export already in progress needs its original route.
+      if (review && (previousSha256 || !file.publication?.exportStarted)) {
+        requireValue(idPattern.test(review.requestId ?? '') && review.approvedRevision === review.revision &&
+          typeof verifySource === 'function', 'A verified media source and explicit review approval are required');
+        await verifySource(file, workflow.purpose);
+        const input = { mediaPath: file.mediaPath, expectedPath, requestId: review.requestId,
+          cues: review.cues, previousSha256, previousCueCount: file.output?.cueCount };
+        verified = await publishReviewed(input);
+        stagedOutput = { ...input, receipt: verified };
+      } else {
+        const routedWorkflow = { ...workflow, files: workflow.files.filter(item => sourceHash.test(item.sourceRevision ?? '')) };
+        const client = await routes[workflow.compute].clientFor(file, routedWorkflow, context,
+          { exportJobId: file.publication?.exportJobId });
+        const cues = review ? review.cues.map(({ cueId, text }) => ({ cueId, text })) :
+          file.accepted.flatMap(page => page.cues);
+        const result = await publish({ client, draft: file.draft, cues, expectedPath,
+          checkpoint: { state: file.publication ?? null, async save(state) {
+            file.publication = state;
+            await write(workflow);
+          } },
+          verifySource: () => verifySource?.(file, workflow.purpose),
+          verifyExportReceipt, checkMissingOutput,
+        });
+        verified = result.verified;
+      }
+      requireValue(typeof verified?.path === 'string' && keyPath(verified.path) === keyPath(expectedPath) &&
+        sourceHash.test(verified.sha256) && verified.cueCount === (review?.cues.length ?? file.draft.totalCount) &&
+        verified.previousSha256 === previousSha256, 'The publisher did not verify the subtitle output');
+      if (previousSha256) {
+        file.corrections = [...(file.corrections ?? []), {
+          path: verified.path, previousSha256, sha256: verified.sha256, reviewRevision: review.revision,
+        }];
+      }
+      Object.assign(file, { status: 'completed', output: verified, error: undefined });
+    } catch (error) {
+      file.error = reason(error, 'publication_blocked');
+      file.status = error?.uncertain === true || ['mcp_transport', 'publication_pending'].includes(file.error.code)
+        ? 'publishing' : 'blocked';
+    }
+    await write(workflow);
+    if (stagedOutput && file.status === 'completed') await finishReviewed(stagedOutput).catch(() => {});
+  }
+
+  async function approveReview({ workflowId, draftId, expectedRevision, expectedOutputSha256 }, context, correction) {
+    return inWorkflow(workflowId, async ({ read, write }) => {
+      const workflow = owned(await read(), workflowId, context);
+      const file = findDraft(workflow, draftId);
+      const review = file.review;
+      requireValue(review && expectedRevision === review.revision, 'The review revision changed');
+      if (correction) {
+        requireValue(sourceHash.test(expectedOutputSha256 ?? '') && review.previousOutputSha256 === expectedOutputSha256,
+          'A published correction requires confirming the exact previous SRT SHA-256');
+      } else {
+        requireValue(!review.previousOutputSha256 && expectedOutputSha256 === undefined,
+          'A published subtitle change requires the separate correction action');
+      }
+      if (review.approvedRevision === expectedRevision && ['completed', 'noSpeech'].includes(file.status))
+        return summary(workflow);
+      requireValue(['awaitingReview', 'needsReview'].includes(file.status) ||
+        (['publishing', 'blocked'].includes(file.status) && review.approvedRevision === expectedRevision),
+      'The subtitle revision is unavailable for approval');
+      validateApprovedReview(review.cues);
+      if (!review.approvedRevision) {
+        review.approvedRevision = expectedRevision;
+        review.requestId = randomUUID();
+      }
+      file.error = undefined;
+      file.status = review.cues.length ? 'publishing' : 'noSpeech';
+      await write(workflow);
+      if (file.status === 'publishing') await publishFile(workflow, file, write, context);
+      return summary(workflow);
+    }, context);
+  }
+
+  return {
+    async start(input, context) {
+      const sessionId = owningSession(context);
+      const { compute, mediaPaths, targetLanguage, purpose = 'final', detectAsrOmissions = true } = input;
+      requireValue(purpose === 'final' || purpose === 'test', 'Choose final or test publication');
+      requireValue(typeof detectAsrOmissions === 'boolean', 'The omission-check option must be true or false');
+      requireValue((compute === 'cpu' || compute === 'gpu') && targetLanguage === 'ru' &&
+        Array.isArray(mediaPaths) && mediaPaths.length >= 1 && mediaPaths.length <= 8 &&
+        mediaPaths.every(path => localAbsolutePath(path) && path.length < 1000) &&
+        new Set(mediaPaths.map(keyPath)).size === mediaPaths.length,
+      'Choose CPU or GPU, Russian, and one to eight distinct local absolute media paths');
+      const workflowId = makeWorkflowId(sessionId, compute, mediaPaths, purpose, detectAsrOmissions);
+      return inWorkflow(workflowId, async ({ read, write }) => {
+        const saved = await read();
+        if (saved) return summary(owned(saved, workflowId, context));
+        const files = [];
+        for (const mediaPath of mediaPaths) {
+          try {
+            const source = await inspectMedia(mediaPath, context, purpose);
+            requireValue(localAbsolutePath(source?.mediaPath) && sourceHash.test(source.sourceRevision) &&
+              !files.some(file => keyPath(file.mediaPath) === keyPath(source.mediaPath)),
+            'The physical media path or source fingerprint is invalid or duplicated');
+            files.push({ ...source, status: 'recognizing' });
+          } catch (error) {
+            files.push({ mediaPath, status: 'needsReview', error: reason(error, 'source_unavailable') });
+          }
+        }
+        const workflow = { workflowId, sessionId, compute, targetLanguage, purpose, detectAsrOmissions, files,
+          status: 'recognizing', recognized: false, routeState: null, tokenKey: randomBytes(32).toString('hex') };
+        await write(workflow);
+        await beginOrRestore(workflow, write, context);
+        return summary(workflow);
+      });
+    },
+
+    async status({ workflowId }, context) {
+      return inWorkflow(workflowId, async ({ read, write }) => {
+        const workflow = owned(await read(), workflowId, context);
+        if (!workflow.recognized) await beginOrRestore(workflow, write, context);
+        for (const file of workflow.files) {
+          if (file.status === 'publishing') await publishFile(workflow, file, write, context);
+        }
+        return summary(workflow);
+      }, context);
+    },
+
+    async read({ workflowId, draftId, offset }, context) {
+      requireValue(idPattern.test(workflowId), 'A valid bridge workflow ID is required');
+      const workflow = owned(await store.read(workflowId), workflowId, context);
+      const file = findDraft(workflow, draftId);
+      requireValue((file.status === 'awaitingTranslation' || file.review) && Number.isInteger(offset) && offset >= 0 &&
+        (file.nextOffset === null || offset <= file.nextOffset) && offset % (file.pageSize ?? normalPageSize) === 0,
+      'The requested bridge page is unavailable');
+      const result = page(workflow, file, offset);
+      return { ...result.view, nextOffset: result.nextOffset };
+    },
+
+    async omissions({ workflowId, draftId, offset = 0, limit = 32 }, context) {
+      requireValue(idPattern.test(workflowId), 'A valid bridge workflow ID is required');
+      const workflow = owned(await store.read(workflowId), workflowId, context);
+      const file = findDraft(workflow, draftId);
+      const route = routes[workflow.compute];
+      requireValue(typeof workflow.detectAsrOmissions === 'boolean' && typeof route?.readOmissions === 'function',
+        'This subtitle draft has no available omission check');
+      return route.readOmissions(file, workflow, context, { offset, limit });
+    },
+
+    async submit({ workflowId, draftId, offset, pageToken, translations }, context) {
+      return inWorkflow(workflowId, async ({ read, write }) => {
+        const workflow = owned(await read(), workflowId, context);
+        const file = findDraft(workflow, draftId);
+        const previous = file.accepted.find(page => page.offset === offset);
+        requireValue(previous || (file.status === 'awaitingTranslation' && offset === file.nextOffset),
+          'The submitted bridge page is out of order or unavailable');
+        const current = page(workflow, file, offset);
+        const cues = resolveTranslationPage(current, { pageToken, translations });
+        if (previous) {
+          requireValue(JSON.stringify(previous.cues) === JSON.stringify(cues),
+            'The submitted page would change accepted translation');
+          return summary(workflow);
+        }
+        for (const [index, cue] of cues.entries()) requireBoundedReviewText(cue.text, offset + index + 1);
+        file.accepted.push({ offset, cues });
+        file.nextOffset = current.nextOffset;
+        if (file.nextOffset === null) {
+          file.review = prepareReview(file.draft, file.accepted);
+          file.status = 'awaitingReview';
+        }
+        await write(workflow);
+        return summary(workflow);
+      }, context);
+    },
+
+    async review({ workflowId, draftId, offset, textOffset }, context) {
+      requireValue(idPattern.test(workflowId), 'A valid bridge workflow ID is required');
+      const workflow = owned(await store.read(workflowId), workflowId, context);
+      const file = findDraft(workflow, draftId);
+      const review = reviewFor(file);
+      requireValue(review, 'The full translation draft is not ready for review');
+      return { workflowId, draftId, ...reviewPage(review, file.draft.sourceCues, offset, textOffset),
+        ...(file.output ? { displayedOutputSha256: file.output.sha256 } : {}),
+        ...(review.previousOutputSha256 ? { previousOutputSha256: review.previousOutputSha256 } : {}) };
+    },
+
+    async edit({ workflowId, draftId, expectedRevision, changes, expectedOutputSha256 }, context) {
+      return inWorkflow(workflowId, async ({ read, write }) => {
+        const workflow = owned(await read(), workflowId, context);
+        const file = findDraft(workflow, draftId);
+        const review = reviewFor(file);
+        requireValue(['awaitingReview', 'needsReview', 'completed'].includes(file.status) && review,
+          'This draft has no editable reviewed translation');
+        requireValue(expectedRevision === review.revision, 'The review revision changed');
+        const previousOutputSha256 = file.output?.sha256;
+        requireValue(previousOutputSha256 === expectedOutputSha256,
+          'A published correction requires the exact previous SRT SHA-256');
+        const next = editReview(review, changes, file.durationMs);
+        if (previousOutputSha256) {
+          requireValue(next.cues.length > 0, 'A published SRT cannot be replaced by an empty file');
+          next.previousOutputSha256 = previousOutputSha256;
+        }
+        Object.assign(file, { status: 'awaitingReview', review: next, error: undefined });
+        await write(workflow);
+        return summary(workflow);
+      }, context);
+    },
+
+    confirm: (input, context) => approveReview(input, context, false),
+    correct: (input, context) => approveReview(input, context, true),
+
+    async hold({ workflowId, draftId, reason: description }, context) {
+      requireValue(typeof description === 'string' && description.trim().length > 0 && description.length <= 400,
+        'A short review reason is required');
+      return inWorkflow(workflowId, async ({ read, write }) => {
+        const workflow = owned(await read(), workflowId, context);
+        const file = findDraft(workflow, draftId);
+        requireValue(['awaitingTranslation', 'awaitingReview'].includes(file.status),
+          'Only an unpublished bridge draft may be held');
+        if (file.review) file.review.revision = createHash('sha256').update(randomUUID()).digest('hex');
+        Object.assign(file, { status: 'needsReview', error: { code: 'source_review', message: description.trim() } });
+        await write(workflow);
+        return summary(workflow);
+      }, context);
+    },
+  };
+}
