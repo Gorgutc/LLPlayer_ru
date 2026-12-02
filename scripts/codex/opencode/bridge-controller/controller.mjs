@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { isAbsolute, normalize, parse } from 'node:path';
 import { createTranslationPage, resolveTranslationPage } from './translation-pages.mjs';
-import { editReview, prepareReview, requireBoundedReviewText, reviewPage, validateApprovedReview } from './review.mjs';
+import { editReview, prepareReview, requireBoundedReviewText, requireLanguageReview, reviewPage, validateApprovedReview } from './review.mjs';
 import { finishReviewedSrt, publishReviewedSrt, verifyPublishedSrt } from './review-publication.mjs';
 
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -306,6 +306,23 @@ export function createBridgeController({
       const expectedPath = outputPath(file.mediaPath);
       const review = file.review;
       const previousSha256 = review?.previousOutputSha256;
+      // Reconcile an already identified native export without starting another one.
+      const knownExport = !previousSha256 && file.publication?.exportStarted &&
+        idPattern.test(file.publication.exportJobId ?? '');
+      if (!knownExport) {
+        const checkedReview = review ?? prepareReview(file.draft, file.accepted);
+        try {
+          requireLanguageReview(checkedReview, file.draft.sourceCues);
+        } catch (error) {
+          if (error?.code !== 'subtitle_language_review_required') throw error;
+          // A legacy export with no reply may already be writing. Preserve that checkpoint
+          // and leave it blocked, instead of retrying it or starting a competing publisher.
+          if (file.publication?.exportStarted) throw error;
+          Object.assign(file, { review: checkedReview, status: 'needsReview', error: reason(error, error.code) });
+          await write(workflow);
+          return;
+        }
+      }
       let verified;
       // A saved review has the complete SRT. Only a native export already in progress needs its original route.
       if (review && (previousSha256 || !file.publication?.exportStarted)) {
@@ -369,6 +386,7 @@ export function createBridgeController({
         (['publishing', 'blocked'].includes(file.status) && review.approvedRevision === expectedRevision),
       'The subtitle revision is unavailable for approval');
       validateApprovedReview(review.cues);
+      requireLanguageReview(review, file.draft.sourceCues);
       if (!review.approvedRevision) {
         review.approvedRevision = expectedRevision;
         review.requestId = randomUUID();
@@ -476,13 +494,30 @@ export function createBridgeController({
 
     async review({ workflowId, draftId, offset, textOffset }, context) {
       requireValue(idPattern.test(workflowId), 'A valid bridge workflow ID is required');
-      const workflow = owned(await store.read(workflowId), workflowId, context);
-      const file = findDraft(workflow, draftId);
-      const review = reviewFor(file);
-      requireValue(review, 'The full translation draft is not ready for review');
-      return { workflowId, draftId, ...reviewPage(review, file.draft.sourceCues, offset, textOffset),
-        ...(file.output ? { displayedOutputSha256: file.output.sha256 } : {}),
-        ...(review.previousOutputSha256 ? { previousOutputSha256: review.previousOutputSha256 } : {}) };
+      function view(workflow) {
+        const file = findDraft(workflow, draftId);
+        const review = reviewFor(file);
+        requireValue(review, 'The full translation draft is not ready for review');
+        const page = reviewPage(review, file.draft.sourceCues, offset, textOffset);
+        const output = { workflowId, draftId, ...page,
+          ...(file.output ? { displayedOutputSha256: file.output.sha256 } : {}),
+          ...(review.previousOutputSha256 ? { previousOutputSha256: review.previousOutputSha256 } : {}) };
+        const readCueIds = new Set(review.languageReview?.readCueIds);
+        const unread = ['awaitingReview', 'needsReview'].includes(file.status)
+          ? (page.recheckedCueIds ?? []).filter(cueId => !readCueIds.has(cueId)) : [];
+        return { review, output, readCueIds, unread };
+      }
+      const first = view(owned(await store.read(workflowId), workflowId, context));
+      if (!first.unread.length) return first.output;
+      return inWorkflow(workflowId, async ({ read, write }) => {
+        const workflow = owned(await read(), workflowId, context);
+        const { review, output, readCueIds, unread } = view(workflow);
+        if (unread.length) {
+          review.languageReview.readCueIds = [...readCueIds, ...unread];
+          await write(workflow);
+        }
+        return output;
+      }, context);
     },
 
     async edit({ workflowId, draftId, expectedRevision, changes, expectedOutputSha256 }, context) {
@@ -496,7 +531,10 @@ export function createBridgeController({
         const previousOutputSha256 = file.output?.sha256;
         requireValue(previousOutputSha256 === expectedOutputSha256,
           'A published correction requires the exact previous SRT SHA-256');
-        const next = editReview(review, changes, file.durationMs);
+        // A new correction of a completed SRT starts fresh. editReview still checks the current cue text.
+        const editableReview = file.status === 'completed' && previousOutputSha256 !== undefined
+          ? { ...review, languageReview: undefined } : review;
+        const next = editReview(editableReview, changes, file.durationMs, file.draft.sourceCues);
         if (previousOutputSha256) {
           requireValue(next.cues.length > 0, 'A published SRT cannot be replaced by an empty file');
           next.previousOutputSha256 = previousOutputSha256;
@@ -522,7 +560,10 @@ export function createBridgeController({
         const file = findDraft(workflow, draftId);
         requireValue(['awaitingTranslation', 'awaitingReview'].includes(file.status),
           'Only an unpublished bridge draft may be held');
-        if (file.review) file.review.revision = createHash('sha256').update(randomUUID()).digest('hex');
+        if (file.review) {
+          file.review.revision = createHash('sha256').update(randomUUID()).digest('hex');
+          if (file.review.languageReview) file.review.languageReview.readCueIds = [];
+        }
         Object.assign(file, { status: 'needsReview', error: { code: 'source_review', message: description.trim() } });
         await write(workflow);
         return verifiedStatus(workflow);
