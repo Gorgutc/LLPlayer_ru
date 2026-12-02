@@ -139,6 +139,7 @@ public sealed class BatchGpuAdmissionTests
         Config config = new(true);
         config.Subtitles.Languages = [Language.English];
         config.Subtitles.ASREngine = SubASREngineType.FasterWhisper;
+        config.Subtitles.ASRSpeechSeparation = false;
         config.Subtitles.FasterWhisperConfig.UseManualEngine = true;
         config.Subtitles.FasterWhisperConfig.ManualEnginePath = Environment.ProcessPath;
         config.Subtitles.FasterWhisperConfig.ExtraArguments = arguments;
