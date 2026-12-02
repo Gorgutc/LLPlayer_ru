@@ -11,6 +11,8 @@
 command = "/absolute/path/to/LLPlayer/mcp/LLPlayer.Mcp"
 ```
 
+Для управляемой тестовой сборки Windows задайте постоянную команду `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:/absolute/path/start-desktop-mcp.ps1`. Храните [скрипт запуска](../scripts/windows/start-desktop-mcp.ps1) вне каталогов отдельных сборок. Он читает `current.json` при каждом запуске MCP, сверяет выбранную квитанцию и запускает её `LLPlayer.Mcp.exe`. Действующая MCP-сессия переключится при следующем запуске. [Runbook сборки и отката](agent/windows-desktop-test-build.md#stdio-mcp-for-the-managed-windows-build)
+
 Модель и её ключи настраиваются в клиенте. Для полного каталога вызовите `llplayer_capabilities`. Он показывает схемы операций, необходимость окна и ограничения ОС. `llplayer_state` возвращает сессии Avalonia и последние задания. Операции получают свой инструмент с префиксом `llplayer_` и точками имени, заменёнными на подчёркивания. Указывайте `requestId` (UUID) для команд с побочным эффектом. При повторе используйте тот же UUID и те же параметры.
 
 Мост использует C# SDK 2.4.0. Он принимает MCP 2026-07-28 через `server/discover` и прежний handshake `initialize`. LLPlayer предоставляет операции `llplayer_job_get`, `llplayer_job_cancel`, `llplayer_job_retry` и `llplayer_job_resume`. `llplayer_host_stop` и `llplayer_host_restart` управляют уже работающим хостом.

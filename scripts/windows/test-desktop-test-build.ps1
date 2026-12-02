@@ -7,7 +7,8 @@ Set-StrictMode -Version 2.0
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Desktop shortcut contract tests require Windows.' }
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $updater = Join-Path $PSScriptRoot 'update-desktop-test-build.ps1'
-$work = Join-Path $repoRoot ('artifacts/windows-desktop-build-tests-' + [guid]::NewGuid().ToString('N'))
+# Keep legacy COM shortcut targets below MAX_PATH when the checkout sits inside a worktree directory.
+$work = Join-Path $repoRoot ('artifacts/dt-' + [guid]::NewGuid().ToString('N'))
 $utf8 = New-Object Text.UTF8Encoding($false)
 $ownerTag = 'LLPlayer.Avalonia.DesktopTest'
 $description = 'LLPlayer native Windows Avalonia test build; managed by update-desktop-test-build.ps1.'
@@ -333,6 +334,77 @@ function Assert-DesktopOnlyContract([string]$DesktopPath, [string]$WpfPath, [str
     $expected = @((Split-Path $WpfPath -Leaf), $shortcutName) | Sort-Object
     Assert-True (($names -join '|') -ceq ($expected -join '|')) $Message
 }
+function New-McpFixture([string]$Package, [string]$Name) {
+    $source = @'
+using System;
+internal static class McpFixture {
+    public static int Main() {
+        string request = Console.ReadLine();
+        if (request != "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"
+            || Environment.GetEnvironmentVariable("LLPLAYER_MCP_FIXTURE") != "inherited") return 2;
+        Console.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"build\":\"BUILD_NAME\"}}");
+        Console.Error.WriteLine("BUILD_NAME diagnostic");
+        string exitCode = Console.ReadLine();
+        return exitCode == null ? 0 : Int32.Parse(exitCode);
+    }
+}
+'@
+    $sourcePath = Join-Path $work "$Name.cs"
+    [IO.File]::WriteAllText($sourcePath, $source.Replace('BUILD_NAME', $Name), $utf8)
+    $exe = Join-Path $Package 'mcp/LLPlayer.Mcp.exe'
+    $compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+    if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+        $compiler = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+    }
+    & $compiler /nologo /target:exe "/out:$exe" $sourcePath
+    Assert-True ($LASTEXITCODE -eq 0) "Failed to compile MCP fixture $Name."
+}
+function Invoke-McpLauncher([string]$Pointer, [string]$ExpectedPackage, [int]$ExitCode = 0, [string]$ExpectedFailure) {
+    $launcher = Join-Path $PSScriptRoot 'start-desktop-mcp.ps1'
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    $start.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -PointerPath "{1}"' -f $launcher, $Pointer
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.EnvironmentVariables['LLPLAYER_MCP_FIXTURE'] = 'inherited'
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if ($ExpectedPackage) {
+            $firstLine = $process.StandardOutput.ReadLineAsync()
+            $process.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize"}')
+            Assert-True ($firstLine.Wait(15000)) 'MCP stdout blocked while stdin remained open.'
+            if ($null -eq $firstLine.Result) {
+                $earlyDiagnostic = if ($stderr.Wait(1000)) { $stderr.Result.Trim() }
+                throw "MCP launcher produced no response. $earlyDiagnostic"
+            }
+            $expected = '{"jsonrpc":"2.0","id":1,"result":{"build":"' + $ExpectedPackage + '"}}'
+            Assert-True ($firstLine.Result -ceq $expected) "MCP selected the wrong package or changed stdout: $($firstLine.Result)"
+            $process.StandardInput.WriteLine([string]$ExitCode)
+        }
+        $process.StandardInput.Close()
+        $remainingOutput = $process.StandardOutput.ReadToEndAsync()
+        Assert-True ($process.WaitForExit(15000)) 'The MCP launcher did not exit after stdin closed.'
+        Assert-True ($remainingOutput.Wait(15000) -and $stderr.Wait(15000)) 'The MCP launcher did not close its output streams.'
+        Assert-True ($remainingOutput.Result -ceq '') 'The MCP launcher wrote unexpected stdout.'
+        $diagnostic = $stderr.Result.Trim()
+        if ($ExpectedPackage) {
+            Assert-True ($process.ExitCode -eq $ExitCode) 'The MCP launcher did not propagate the child exit code.'
+            Assert-True ($diagnostic -ceq "$ExpectedPackage diagnostic") 'The MCP launcher did not preserve the child stderr.'
+        }
+        else {
+            Assert-True ($process.ExitCode -ne 0 -and $diagnostic.StartsWith('LLPlayer MCP launcher:') -and
+                $diagnostic -match $ExpectedFailure) "MCP launch did not fail as expected: $diagnostic"
+        }
+    }
+    finally {
+        if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+        $process.Dispose()
+    }
+}
 $dotnetRootBefore = [Environment]::GetEnvironmentVariable('DOTNET_ROOT'); $dotnetRootX64Before = [Environment]::GetEnvironmentVariable('DOTNET_ROOT_X64')
 $userDotnetRootBefore = [Environment]::GetEnvironmentVariable('DOTNET_ROOT', 'User'); $userDotnetRootX64Before = [Environment]::GetEnvironmentVariable('DOTNET_ROOT_X64', 'User')
 $machineDotnetRootBefore = [Environment]::GetEnvironmentVariable('DOTNET_ROOT', 'Machine'); $machineDotnetRootX64Before = [Environment]::GetEnvironmentVariable('DOTNET_ROOT_X64', 'Machine')
@@ -343,9 +415,14 @@ $desktop = New-Desktop 'desktop'
 $wpf = Join-Path $desktop 'LLPlayer.lnk'
 Write-File $desktop 'LLPlayer.lnk' 'Original WPF shortcut sentinel'
 $wpfHash = Hash $wpf
-$install = Join-Path $work 'install'
+$installName = if ($RetentionAfterThirdRefresh) { 'install ' + [char]0x0416 } else { 'install' }
+$install = Join-Path $work $installName
 $params = @{ InstallRoot = $install; DesktopPath = $desktop; IconPath = $icon }
 try {
+    if ($RetentionAfterThirdRefresh) {
+        New-McpFixture $packageA 'package-a'
+        New-McpFixture $packageB 'package-b'
+    }
     # --- 1. Static deployment contract -------------------------------------------------------------------
     $updaterText = Get-Content -LiteralPath $updater -Raw
     $updaterTokens = $null; $updaterErrors = $null
@@ -390,6 +467,7 @@ try {
 
     # --- 2. First direct selection and independent readback ----------------------------------------------
     $first = & $updater @params -PackageDir $packageA
+    if ($RetentionAfterThirdRefresh) { Invoke-McpLauncher $first.currentPath 'package-a' }
     $state1 = Read-Json $first.currentPath
     $owner1 = Read-Json $first.ownerPath
     $receipt1 = Read-Json $first.receiptPath
@@ -471,8 +549,33 @@ try {
     Assert-True ((Hash $wpf) -ceq $wpfHash) 'Refresh changed the original WPF shortcut.'
     Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $install 'builds') -Directory).Count -eq 2) 'Refresh did not retain exactly the two immutable builds.'
     if ($RetentionAfterThirdRefresh) {
+        Invoke-McpLauncher $second.currentPath 'package-b' 37
         $third = & $updater @params -PackageDir $packageA
-        Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $install 'builds') -Directory).Count -eq 2) 'Third refresh must retain current plus one fallback (two builds). '
+        Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $install 'builds') -Directory).Count -eq 2) 'Third refresh must retain current plus one fallback (two builds).'
+        Assert-True (-not (Test-Path -LiteralPath $firstPayload)) 'The old absolute MCP path still exists after third refresh.'
+        Invoke-McpLauncher $third.currentPath 'package-a'
+        Invoke-McpLauncher (Join-Path $install 'missing.json') -ExpectedFailure 'missing\.json'
+        $badModePointer = Join-Path $install 'bad-mode.json'
+        $badMode = Read-Json $third.currentPath
+        $badMode.sourceCommit = 'a' * 40
+        Write-Json $badModePointer $badMode
+        Invoke-McpLauncher $badModePointer -ExpectedFailure 'Invalid Desktop build pointer'
+        $receiptBytes = [IO.File]::ReadAllBytes($third.receiptPath)
+        try {
+            [IO.File]::AppendAllText($third.receiptPath, ' ')
+            Invoke-McpLauncher $third.currentPath -ExpectedFailure 'receipt hash differs'
+        }
+        finally { [IO.File]::WriteAllBytes($third.receiptPath, $receiptBytes) }
+        $mcpExe = Join-Path $third.payloadPath 'mcp/LLPlayer.Mcp.exe'
+        $mcpBytes = [IO.File]::ReadAllBytes($mcpExe)
+        $changedMcp = $mcpBytes.Clone()
+        $changedMcp[-1] = $changedMcp[-1] -bxor 1
+        try {
+            [IO.File]::WriteAllBytes($mcpExe, $changedMcp)
+            Invoke-McpLauncher $third.currentPath -ExpectedFailure 'executable differs'
+        }
+        finally { [IO.File]::WriteAllBytes($mcpExe, $mcpBytes) }
+        Write-Host "Windows desktop third refresh and MCP launcher contracts passed: $script:passed. Fixtures retained: $work"
         return
     }
     $link2 = Get-Link $second.shortcutPath
