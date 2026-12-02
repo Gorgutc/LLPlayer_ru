@@ -145,6 +145,192 @@ test('after an ambiguous admission, recovery uses exact status and never starts 
   assert.equal(f.calls.filter(x => x === 'status').length, 1);
 });
 
+test('an original admission not found by the broker is actionable and cannot trigger a second run', async () => {
+  const f = fixture();
+  f.options.broker.run = async () => { f.calls.push('run'); throw Error('connection lost'); };
+  const missing = Object.assign(Error('Original GPU admission not found'), {
+    code: 'gpu_admission_unconfirmed', retryable: true,
+  });
+  f.options.broker.status = async () => { f.calls.push('status'); throw missing; };
+  const route = createGpuRoute(f.options);
+  await assert.rejects(route.recognize(f.workflow, f.save, f.context), { code: 'gpu_settlement_unconfirmed' });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(route.recognize(f.workflow, f.save, f.context), missing);
+  }
+  assert.equal(f.workflow.routeState.phase, 'admission_pending');
+  assert.deepEqual(f.calls, ['provision', 'save', 'run', 'status', 'status']);
+});
+
+function markNeverSubmitted(settlement) {
+  Object.assign(settlement, {
+    submitOutcome: 'not_sent', cancelRequested: true, status: 'cancelled', files: [],
+    cleanup: { verified: true, engine: 'llplayer-whisper', notRequired: true },
+  });
+}
+
+test('a proved terminal not_sent admission offers explicit retry without an execution journal', async () => {
+  const f = fixture();
+  markNeverSubmitted(f.settlement);
+  f.options.broker.run = async () => { f.calls.push('run'); throw Error('submit response lost'); };
+  f.options.readBrokerJournal = async () => { assert.fail('an undispatched worker cannot have an execution journal'); };
+  const route = createGpuRoute(f.options);
+  await assert.rejects(route.recognize(f.workflow, f.save, f.context), { code: 'gpu_settlement_unconfirmed' });
+  const result = await createGpuRoute(f.options).recognize(f.workflow, f.save, f.context);
+  assert.deepEqual(result.files.map(file => file.mediaPath), f.plan.files.map(file => file.mediaPath));
+  assert.ok(result.files.every(file => file.error?.code === 'gpu_submit_not_sent' &&
+    file.error.retryable === true && !file.draft));
+  assert.match(result.files[0].error.message, /cancelled before dispatch.*one new child/);
+  assert.equal(f.workflow.routeState.phase, 'settled');
+  assert.equal(f.workflow.routeState.submitOutcome, 'not_sent');
+  assert.equal(f.workflow.routeState.terminalLeaseId, f.settlement.leaseId);
+  assert.deepEqual(f.workflow.routeState.terminalFiles, []);
+  assert.deepEqual(f.calls, ['provision', 'save', 'run', 'status', 'save']);
+  f.settlement.leaseId = 'different-lease';
+  await assert.rejects(createGpuRoute(f.options).recognize(f.workflow, f.save, f.context),
+    { code: 'gpu_settlement_unconfirmed' });
+  assert.equal(f.workflow.routeState.terminalLeaseId, 'fixture-lease');
+});
+
+test('a direct terminal response without an outcome reads the exact lease before settling', async t => {
+  for (const sameLease of [true, false]) {
+    await t.test(sameLease ? 'exact lease' : 'different lease', async () => {
+      const f = fixture();
+      markNeverSubmitted(f.settlement);
+      f.options.broker.run = async () => {
+        f.calls.push('run');
+        const { submitOutcome, cancelRequested, ...legacyReceipt } = f.settlement;
+        return { ...legacyReceipt, leaseId: 'original-lease' };
+      };
+      if (sameLease) f.settlement.leaseId = 'original-lease';
+      f.options.readBrokerJournal = async () => { assert.fail('an undispatched worker cannot have an execution journal'); };
+      const recognition = createGpuRoute(f.options).recognize(f.workflow, f.save, f.context);
+      if (sameLease) {
+        const result = await recognition;
+        assert.ok(result.files.every(file => file.error?.code === 'gpu_submit_not_sent' && file.error.retryable === true));
+        assert.deepEqual(f.calls, ['provision', 'save', 'run', 'status', 'save']);
+      } else {
+        await assert.rejects(recognition, { code: 'gpu_settlement_unconfirmed' });
+        assert.equal(f.workflow.routeState.phase, 'admission_pending');
+        assert.deepEqual(f.calls, ['provision', 'save', 'run', 'status']);
+      }
+    });
+  }
+});
+
+test('possible dispatch or incomplete recovery proofs keep admission open without a worker journal', async t => {
+  const mutations = {
+    'possibly submitted': settlement => { settlement.submitOutcome = 'possibly_submitted'; },
+    'accepted': settlement => { settlement.submitOutcome = 'accepted'; },
+    'not cancelled': settlement => { settlement.cancelRequested = false; },
+    'cleanup unverified': settlement => { settlement.cleanup.verified = false; },
+    'cleanup required': settlement => { settlement.cleanup.notRequired = false; },
+    'different cleanup engine': settlement => { settlement.cleanup.engine = 'other'; },
+    'restore unverified': settlement => { settlement.restore.verified = false; },
+    'different model': settlement => { settlement.restore.modelKey = 'other'; },
+    'missing lease': settlement => { delete settlement.leaseId; },
+    'different batch': settlement => { settlement.batchId = id(999); },
+    'different session': settlement => { settlement.sessionId = 'ses_other'; },
+    'unattested results': settlement => { settlement.files.push({ mediaPath: mediaPath('first') }); },
+  };
+  for (const [label, mutate] of Object.entries(mutations)) {
+    await t.test(label, async () => {
+      const f = fixture();
+      markNeverSubmitted(f.settlement);
+      mutate(f.settlement);
+      f.options.broker.run = async () => { f.calls.push('run'); throw Error('submit response lost'); };
+      f.options.readBrokerJournal = async () => { throw Object.assign(Error('no journal'), { code: 'ENOENT' }); };
+      const route = createGpuRoute(f.options);
+      for (let attempt = 0; attempt < 2; attempt++)
+        await assert.rejects(route.recognize(f.workflow, f.save, f.context), { code: 'gpu_settlement_unconfirmed' });
+      assert.equal(f.workflow.routeState.phase, 'admission_pending');
+      assert.deepEqual(f.calls, ['provision', 'save', 'run', 'status']);
+    });
+  }
+});
+
+test('a saved GPU admission can settle after temporary absence and import a verified cancelled prefix', async () => {
+  const f = fixture({ detectAsrOmissions: true });
+  f.options.broker.run = async () => { f.calls.push('run'); throw Error('connection lost'); };
+  const status = f.options.broker.status;
+  let ready = false;
+  f.options.broker.status = () => ready ? status() : null;
+  const route = createGpuRoute(f.options);
+  await assert.rejects(route.recognize(f.workflow, f.save, f.context), { code: 'gpu_settlement_unconfirmed' });
+  assert.equal(f.workflow.routeState.phase, 'admission_pending');
+  const unavailable = await route.recognize(f.workflow, f.save, f.context);
+  assert.equal(unavailable.pending, true);
+  assert.equal(unavailable.error.code, 'gpu_settlement_pending');
+  assert.equal(f.workflow.routeState.phase, 'admission_pending');
+
+  ready = true;
+  f.settlement.status = 'cancelled';
+  f.settlement.files.pop();
+  f.journal.files.pop();
+  f.journal.cancelRequested = true;
+  f.journal.error = 'LLPlayer ControlHost HTTP 400';
+  const result = await route.recognize(f.workflow, f.save, f.context);
+  assert.equal(result.files[0].draft.jobId, id(20));
+  assert.equal(result.files[1].mediaPath, f.plan.files[1].mediaPath);
+  assert.equal(result.files[1].error.code, 'gpu_recognition_not_completed');
+  assert.equal(result.files[1].error.retryable, true);
+  assert.equal(f.workflow.routeState.phase, 'settled');
+  assert.deepEqual(f.workflow.routeState.terminalFiles, f.settlement.files);
+  assert.ok(await route.clientFor(result.files[0], f.workflow, f.context));
+  assert.equal(f.calls.filter(x => x === 'provision').length, 1);
+  assert.equal(f.calls.filter(x => x === 'run').length, 1);
+});
+
+test('an explicitly cancelled native row can be retried after a fully attested terminal cancellation', async () => {
+  const f = fixture();
+  f.settlement.status = 'cancelled';
+  f.journal.cancelRequested = true;
+  const { mediaPath, requestId, jobId, revision } = f.settlement.files[1];
+  f.settlement.files[1] = { mediaPath, requestId, jobId, revision, status: 'cancelled' };
+  f.journal.files[1] = structuredClone(f.settlement.files[1]);
+  const result = await createGpuRoute(f.options).recognize(f.workflow, f.save, f.context);
+  assert.equal(result.files[0].draft.jobId, id(20));
+  assert.equal(result.files[1].error.code, 'gpu_recognition_not_completed');
+  assert.equal(result.files[1].error.retryable, true);
+  assert.equal(f.calls.filter(x => x === 'connectDraft').length, 1);
+});
+
+test('a worker interruption with a verified terminal error preserves an attested recognition', async () => {
+  const f = fixture();
+  f.settlement.status = 'failed';
+  f.settlement.files.pop();
+  f.journal.files.pop();
+  f.journal.error = 'Batch driver interrupted before confirmed completion';
+  const result = await createGpuRoute(f.options).recognize(f.workflow, f.save, f.context);
+  assert.equal(result.files[0].draft.jobId, id(20));
+  assert.equal(result.files[1].error.retryable, true);
+});
+
+test('interrupted recognition accepts only an exact, drained and restored terminal prefix', async () => {
+  for (const invalidate of [
+    f => { f.settlement.cleanup.nativeFree = false; },
+    f => { f.settlement.restore.verified = false; },
+    f => { f.journal.identity.ownerSessionId = 'ses_other'; },
+    f => { f.journal.identity.leaseId = 'different-lease'; },
+    f => { f.journal.identity.planDigest = '0'.repeat(64); },
+    f => { f.journal.pending = { jobId: id(99) }; },
+    f => { f.journal.files[0].draftRevision = '0'.repeat(64); },
+    f => { f.settlement.files.shift(); f.journal.files.shift(); },
+    f => { f.settlement.status = 'success'; },
+    f => { f.settlement.status = 'failed'; f.journal.cancelRequested = false; },
+  ]) {
+    const f = fixture();
+    f.settlement.status = 'cancelled';
+    f.journal.cancelRequested = true;
+    invalidate(f);
+    f.settlement.files.length = 1;
+    f.journal.files.length = 1;
+    await assert.rejects(createGpuRoute(f.options).recognize(f.workflow, f.save, f.context),
+      { code: 'gpu_settlement_unconfirmed' });
+    assert.ok(!f.calls.includes('connectDraft'));
+    assert.equal(f.workflow.routeState.phase, 'admission_pending');
+  }
+});
+
 test('an isolated file failure preserves a ready sibling only with fully verified terminal proofs', async () => {
   const f = fixture();
   const failed = {

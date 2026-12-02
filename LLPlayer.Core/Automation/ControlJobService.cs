@@ -184,6 +184,8 @@ public sealed class ControlJobService : IControlJobService, IAsyncDisposable
                 job = store.Save(job, job.State with { Status = ControlJobStatus.Cancelling, Stage = "cancelling" });
                 worker.SignalCancellation();
             }
+            else if (action.ActiveOnly)
+                return Task.FromResult(new ControlResult(job.State.JobId, job.State.Revision));
             else if (job.State.Status is ControlJobStatus.AwaitingTranslation or ControlJobStatus.Interrupted)
                 job = store.Save(job, job.State with { Status = ControlJobStatus.Cancelled, Stage = "cancelled" });
             return Task.FromResult(Result(job.State));

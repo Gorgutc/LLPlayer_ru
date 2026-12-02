@@ -249,3 +249,25 @@ Only the real default refresh and its readback establish deployment evidence. Bi
 tested commit and script SHA-256 values and keep the actual log; report the actual result without a fixed passing-case
 count. Complete a spawned infrastructure/instruction review and final `/review` before handoff, and keep generated
 payloads, receipts and logs out of source Git.
+
+## Stdio MCP for the managed Windows build
+
+Copy `scripts/windows/start-desktop-mcp.ps1` to a stable local path outside `InstallRoot`, such as
+`%USERPROFILE%\Applications\LLPlayer-Mcp\start-desktop-mcp.ps1`. Point the MCP client at that copy.
+Keep its existing MCP protocol, timeouts, permission rules, and environment for the selected LLPlayer profile.
+For OpenCode, use the same command array in each profile that declares the server, or inherit the global entry
+after confirming it is effective in both projects.
+
+```json
+["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "C:/Users/Example/Applications/LLPlayer-Mcp/start-desktop-mcp.ps1"]
+```
+
+Each new process reads the updater's `current.json`, verifies the selected schema-2 receipt and its MCP executable,
+and passes the client's standard streams and environment to the executable. Restart the MCP session to use a new
+selection after an update or rollback. The launcher reports selection errors on stderr. The updater continues to
+own selection and rollback. Use `-PointerPath` with an isolated install when testing.
+
+Before changing a client configuration, back up the exact file and record its SHA-256. To undo the client change,
+restore the affected entry from the backup, or restore the complete file when it has received no later edits.
+Use the verified earlier package procedure above to undo a Desktop payload selection. The HTTP bridge has its own
+ControlHost pins and is updated separately. The bridge's first-time installer expects a project-local MCP entry.

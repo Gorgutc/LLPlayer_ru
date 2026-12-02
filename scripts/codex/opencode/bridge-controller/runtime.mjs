@@ -90,7 +90,7 @@ export function createMediaAccess({ roots, testRoots = [], ffprobe, defaultSourc
   };
 }
 
-function createBrokerStatus({ keyPath, whisperRoutes }) {
+export function createBrokerStatus({ keyPath, whisperRoutes, fetchImpl = fetch }) {
   return async ({ batchId, sessionId, provider, model, expectedPlanDigest, signal }) => {
     const route = whisperRoutes[provider];
     requireValue(route?.model === model, 'Unknown native broker recovery route');
@@ -98,11 +98,15 @@ function createBrokerStatus({ keyPath, whisperRoutes }) {
     requireValue(key.length > 16 && !/[\r\n]/.test(key), 'Local broker credential unavailable');
     const identity = new URLSearchParams({ jobId: batchId, ownerSessionId: sessionId });
     const timeout = AbortSignal.timeout(12_000);
-    const response = await fetch(nativeOrigin + '/admin/external-gpu/whisper-status?' + identity, {
+    const response = await fetchImpl(nativeOrigin + '/admin/external-gpu/whisper-status?' + identity, {
       headers: { authorization: 'Bearer ' + key }, redirect: 'error',
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
-    if (response.status === 404) return null;
+    if (response.status === 404) {
+      throw Object.assign(Error('The broker did not find the original GPU admission. Verify its saved receipt and check the same workflow status again.'), {
+        code: 'gpu_admission_unconfirmed', retryable: true,
+      });
+    }
     requireValue(response.ok, 'Broker status read failed with HTTP ' + response.status);
     const { externalGpu: state } = await response.json();
     requireValue(state?.mode === 'llplayer-whisper-v1' && state.jobId === batchId &&
@@ -111,6 +115,7 @@ function createBrokerStatus({ keyPath, whisperRoutes }) {
     'The broker recovery receipt is outside the original admission');
     if (state.phase !== 'COMPLETE') return null;
     return { batchId, sessionId, status: state.result?.status, files: state.result?.files,
+      submitOutcome: state.submitOutcome, cancelRequested: state.cancelRequested,
       leaseId: state.leaseId, cleanup: state.cleanupProof, restore: state.restoreProof };
   };
 }

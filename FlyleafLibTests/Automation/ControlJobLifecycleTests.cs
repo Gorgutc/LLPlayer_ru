@@ -179,8 +179,10 @@ public sealed class ControlJobLifecycleTests : IDisposable
         Assert.NotEqual(initial, restarted.FingerprintSettings("changed-settings"u8.ToArray()));
     }
 
-    [Fact]
-    public async Task An_accepted_job_is_cancelled_only_after_the_handler_exits()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_accepted_job_is_cancelled_only_after_the_handler_exits(bool activeOnly)
     {
         using var deadline = Deadline();
         var started = Checkpoint();
@@ -202,7 +204,12 @@ public sealed class ControlJobLifecycleTests : IDisposable
         try
         {
             await started.Task.WaitAsync(deadline.Token);
-            await service.CancelAsync(new(id, scope), deadline.Token);
+            var action = activeOnly ? ActiveOnlyCancel(id, scope) : new ControlJobAction(id, scope);
+            var wrongOwner = await service.CancelAsync(action with { Scope = new("other") }, deadline.Token);
+            Assert.Equal("job_not_found", wrongOwner.Error?.Code);
+            Assert.False(cancellationObserved.Task.IsCompleted);
+            var cancelled = await service.CancelAsync(action, deadline.Token);
+            Assert.Null(cancelled.Error);
             await cancellationObserved.Task.WaitAsync(deadline.Token);
             Assert.Equal(ControlJobStatus.Cancelling, (await service.GetAsync(scope, id, deadline.Token))?.Status);
         }
@@ -213,6 +220,46 @@ public sealed class ControlJobLifecycleTests : IDisposable
         Assert.Equal([ControlJobStatus.Accepted, ControlJobStatus.Running, ControlJobStatus.Cancelling, ControlJobStatus.Cancelled],
             first.Concat(tail).Select(change => change.Job.Status));
         Assert.True(tail[0].Sequence > first[^1].Sequence);
+    }
+
+    [Theory]
+    [InlineData(ControlJobStatus.AwaitingTranslation)]
+    [InlineData(ControlJobStatus.Interrupted)]
+    [InlineData(ControlJobStatus.Completed)]
+    [InlineData(ControlJobStatus.Failed)]
+    [InlineData(ControlJobStatus.Cancelled)]
+    public async Task Active_only_cancel_leaves_a_settled_job_intact(ControlJobStatus state)
+    {
+        using var deadline = Deadline();
+        var checkpoint = Json("""{"cue":"keep the recognised source"}""");
+        var error = state == ControlJobStatus.Failed ? new ControlError("test_failure", "Fixture failure.") : null;
+        await using var service = NewService((context, _) =>
+        {
+            context.SaveCheckpoint(checkpoint);
+            return Task.FromResult(new ControlJobOutcome(state, checkpoint, error));
+        });
+        Guid id = (await service.EnqueueAsync(MakeRequest("{}"), deadline.Token)).JobId!.Value;
+        var settled = await WaitForAsync(service, id, state, deadline.Token);
+
+        // The last job poll can have seen a running worker even though it settles before the cancel reaches the host.
+        var result = await service.CancelAsync(ActiveOnlyCancel(id, scope), deadline.Token);
+
+        Assert.Null(result.Error);
+        Assert.Equal(id, result.JobId);
+        Assert.Equal(settled.Revision, result.Revision);
+        var after = Assert.IsType<ControlJob>(await service.GetAsync(scope, id, deadline.Token));
+        Assert.Equal(state, after.Status);
+        Assert.Equal(settled.Revision, after.Revision);
+        Assert.Equal(settled.UpdatedAt, after.UpdatedAt);
+        Assert.Equal(checkpoint.GetRawText(), after.Value?.GetRawText());
+        Assert.Equal(error, after.Error);
+        if (state is ControlJobStatus.AwaitingTranslation or ControlJobStatus.Interrupted)
+        {
+            var legacyAction = new ControlJobAction(id, scope);
+            Assert.False(ControlProtocol.Encode(legacyAction).TryGetProperty("activeOnly", out _));
+            await service.CancelAsync(legacyAction, deadline.Token);
+            await WaitForAsync(service, id, ControlJobStatus.Cancelled, deadline.Token);
+        }
     }
 
     [Fact]
@@ -386,6 +433,9 @@ public sealed class ControlJobLifecycleTests : IDisposable
     }
 
     private ControlRequest MakeRequest(string arguments) => new(Guid.NewGuid(), "test", scope, null, Json(arguments));
+
+    private static ControlJobAction ActiveOnlyCancel(Guid jobId, ControlScope scope) =>
+        ControlProtocol.Encode(new { jobId, scope, activeOnly = true }).Deserialize<ControlJobAction>(ControlProtocol.Json)!;
 
     private ControlJobService NewService(ControlJobHandler handler, string operation = "test") =>
         new(directory, new Dictionary<string, ControlJobHandler> { [operation] = handler });

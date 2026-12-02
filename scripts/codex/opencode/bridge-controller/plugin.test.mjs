@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { createBridgeController } from './controller.mjs';
 import { createCpuRoute } from './cpu-route.mjs';
 import { setupBridge } from './index.mjs';
+import { createWorkflowStore } from './journal.mjs';
 
 test('registers only the high-level bridge interface and trusts session/model from native hooks', async () => {
   const hooks = new Map();
@@ -186,17 +190,14 @@ test('uses the native selection for direct CPU and default child delegation', as
   assert.deepEqual(await fixture.invoke(), { admitted: true });
 });
 
-test('status retries a blocked workflow only after the native provider and model match', async () => {
+test('status retries a blocked workflow only after the native provider and model match', async t => {
   const mediaPath = process.platform === 'win32' ? 'S:/course/model-test.mp4' : '/course/model-test.mp4';
-  let stored;
+  const directory = await mkdtemp(join(tmpdir(), 'llplayer-bridge-plugin-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
   let connects = 0;
   let starts = 0;
   const controller = createBridgeController({
-    store: {
-      read: async () => structuredClone(stored),
-      withLock: async (_, run) => run({ read: async () => structuredClone(stored),
-        write: async value => { stored = structuredClone(value); } }),
-    },
+    store: createWorkflowStore(directory),
     async inspectMedia() { return { mediaPath, sourceRevision: 'e'.repeat(64), streamIndex: 1, sourceLanguage: 'en' }; },
     routes: { cpu: createCpuRoute({
       async connect() { connects++; return { identity: 'cpu-profile', omissionsSupported: true, call() {} }; },

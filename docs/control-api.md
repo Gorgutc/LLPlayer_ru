@@ -11,6 +11,8 @@
 command = "/absolute/path/to/LLPlayer/mcp/LLPlayer.Mcp"
 ```
 
+Для управляемой тестовой сборки Windows задайте постоянную команду `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:/absolute/path/start-desktop-mcp.ps1`. Храните [скрипт запуска](../scripts/windows/start-desktop-mcp.ps1) вне каталогов отдельных сборок. Он читает `current.json` при каждом запуске MCP, сверяет выбранную квитанцию и запускает её `LLPlayer.Mcp.exe`. Действующая MCP-сессия переключится при следующем запуске. [Runbook сборки и отката](agent/windows-desktop-test-build.md#stdio-mcp-for-the-managed-windows-build)
+
 Модель и её ключи настраиваются в клиенте. Для полного каталога вызовите `llplayer_capabilities`. Он показывает схемы операций, необходимость окна и ограничения ОС. `llplayer_state` возвращает сессии Avalonia и последние задания. Операции получают свой инструмент с префиксом `llplayer_` и точками имени, заменёнными на подчёркивания. Указывайте `requestId` (UUID) для команд с побочным эффектом. При повторе используйте тот же UUID и те же параметры.
 
 Мост использует C# SDK 2.4.0. Он принимает MCP 2026-07-28 через `server/discover` и прежний handshake `initialize`. LLPlayer предоставляет операции `llplayer_job_get`, `llplayer_job_cancel`, `llplayer_job_retry` и `llplayer_job_resume`. `llplayer_host_stop` и `llplayer_host_restart` управляют уже работающим хостом.
@@ -78,6 +80,7 @@ approval_mode = "approve"
 - `POST /v1/operations` — вызов с полями `requestId`, `operationId`, `scope`, `expectedRevision` и `arguments`. Обычный `scope` содержит `{"profileId":"default"}`. Для операций без ожидаемой ревизии передайте `null`.
 - `GET /v1/jobs` и `GET /v1/jobs/{jobId}` — задания и результаты. Список принимает `cursor` и `limit`.
 - `POST /v1/jobs/{jobId}/cancel`, `/retry` и `/resume` — команды с телом `{"jobId":"...","scope":{"profileId":"default"}}`.
+- В HTTP-запросе `/cancel` значение `activeOnly: true` ограничивает отмену активным исполнителем. Если задание уже завершилось, запрос оставляет итог и ревизию без изменений. После ответа проверьте конечный статус задания и завершение очистки.
 - `GET /v1/events` — события заданий. Чтобы продолжить поток, передайте последний `id` в `Last-Event-ID`.
 - `POST /v1/stop` — остановка после отмены и подтверждённой очистки. При `cleanup_pending` хост остаётся доступен для проверки заданий.
 - `POST /v1/restart` — та же очистка с запуском нового экземпляра. Ответ `202` подтверждает принятие запроса. Сверьте новую квитанцию обнаружения и `instanceId` через `/v1/identity`.

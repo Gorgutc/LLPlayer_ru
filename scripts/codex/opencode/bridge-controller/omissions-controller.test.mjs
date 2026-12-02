@@ -14,17 +14,19 @@ function fixture() {
   const saved = new Map();
   const starts = [];
   const reads = [];
+  const record = key => ({ read: () => store.read(key), write: async value => saved.set(key, structuredClone(value)) });
   const store = {
     async read(key) { return structuredClone(saved.get(key)); },
-    async withLock(key, work) {
-      return work({ read: () => store.read(key), write: async value => saved.set(key, structuredClone(value)) });
-    },
+    async withLock(key, work) { return work(record(key)); },
+    async withLocks(keys, work) { return work(new Map(keys.map(key => [key, record(key)]))); },
+    async *legacyWorkflows() {},
   };
   const api = createBridgeController({ store,
     async inspectMedia(path) { return { mediaPath: path, sourceRevision: 'a'.repeat(64) }; },
     routes: { cpu: {
       async recognize(workflow) {
         starts.push(workflow.detectAsrOmissions);
+        const [{ mediaPath }] = workflow.files;
         return { files: [{ mediaPath, omissionDetection: check(workflow.detectAsrOmissions),
           draft: { mediaPath, targetLanguage: 'ru', jobId: '9cc19412-993c-4ae2-a99d-b799570afcc2',
             documentId: '2435db1d-df54-482f-90b4-bba92ab37f5b', revision: 'b'.repeat(64), totalCount: 1, sourceCues } }] };
@@ -43,7 +45,7 @@ test('omission checking defaults on and the same default is exactly replayed; of
   const { api, starts } = fixture();
   const on = await api.start(input, owner);
   assert.deepEqual(await api.start({ ...input, detectAsrOmissions: true }, owner), on);
-  const off = await api.start({ ...input, detectAsrOmissions: false }, owner);
+  const off = await api.start({ ...input, mediaPaths: [resolve('omissions-off-test.mp4')], detectAsrOmissions: false }, owner);
   assert.deepEqual(starts, [true, false]);
   assert.notEqual(off.workflowId, on.workflowId);
   assert.deepEqual(on.files[0].omissionDetection, check(true));
