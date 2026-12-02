@@ -337,14 +337,20 @@ function Assert-DesktopOnlyContract([string]$DesktopPath, [string]$WpfPath, [str
 function New-McpFixture([string]$Package, [string]$Name) {
     $source = @'
 using System;
+using System.IO;
+using System.Text;
 internal static class McpFixture {
     public static int Main() {
-        string request = Console.ReadLine();
-        if (request != "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"
+        var encoding = new UTF8Encoding(false, true);
+        var stdin = new StreamReader(Console.OpenStandardInput(), encoding, false);
+        var stdout = new StreamWriter(Console.OpenStandardOutput(), encoding) { AutoFlush = true };
+        const string probe = "\u0416\u5B57";
+        string request = stdin.ReadLine();
+        if (request != "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"probe\":\"" + probe + "\"}}"
             || Environment.GetEnvironmentVariable("LLPLAYER_MCP_FIXTURE") != "inherited") return 2;
-        Console.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"build\":\"BUILD_NAME\"}}");
+        stdout.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"build\":\"BUILD_NAME\",\"probe\":\"" + probe + "\"}}");
         Console.Error.WriteLine("BUILD_NAME diagnostic");
-        string exitCode = Console.ReadLine();
+        string exitCode = stdin.ReadLine();
         return exitCode == null ? 0 : Int32.Parse(exitCode);
     }
 }
@@ -369,21 +375,30 @@ function Invoke-McpLauncher([string]$Pointer, [string]$ExpectedPackage, [int]$Ex
     $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = $utf8
+    $start.StandardErrorEncoding = $utf8
     $start.EnvironmentVariables['LLPLAYER_MCP_FIXTURE'] = 'inherited'
     $process = [Diagnostics.Process]::Start($start)
     try {
         $stderr = $process.StandardError.ReadToEndAsync()
         if ($ExpectedPackage) {
+            $probe = [string][char]0x0416 + [char]0x5B57
+            $request = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"probe":"' + $probe + '"}}'
+            $requestBytes = $utf8.GetBytes($request + [Environment]::NewLine)
             $firstLine = $process.StandardOutput.ReadLineAsync()
-            $process.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize"}')
+            $stdin = $process.StandardInput.BaseStream
+            $stdin.Write($requestBytes, 0, $requestBytes.Length)
+            $stdin.Flush()
             Assert-True ($firstLine.Wait(15000)) 'MCP stdout blocked while stdin remained open.'
             if ($null -eq $firstLine.Result) {
                 $earlyDiagnostic = if ($stderr.Wait(1000)) { $stderr.Result.Trim() }
                 throw "MCP launcher produced no response. $earlyDiagnostic"
             }
-            $expected = '{"jsonrpc":"2.0","id":1,"result":{"build":"' + $ExpectedPackage + '"}}'
+            $expected = '{"jsonrpc":"2.0","id":1,"result":{"build":"' + $ExpectedPackage + '","probe":"' + $probe + '"}}'
             Assert-True ($firstLine.Result -ceq $expected) "MCP selected the wrong package or changed stdout: $($firstLine.Result)"
-            $process.StandardInput.WriteLine([string]$ExitCode)
+            $exitBytes = $utf8.GetBytes([string]$ExitCode + [Environment]::NewLine)
+            $stdin.Write($exitBytes, 0, $exitBytes.Length)
+            $stdin.Flush()
         }
         $process.StandardInput.Close()
         $remainingOutput = $process.StandardOutput.ReadToEndAsync()
@@ -405,6 +420,32 @@ function Invoke-McpLauncher([string]$Pointer, [string]$ExpectedPackage, [int]$Ex
         $process.Dispose()
     }
 }
+function Assert-McpUnicodePath([string]$SelectedReceiptPath) {
+    # Keep COM shortcut serialization out of the launcher's Unicode path test.
+    $source = Read-Json $SelectedReceiptPath
+    $root = Join-Path $work ('mcp ' + [char]0x0416)
+    $build = Join-Path $root ('builds/' + $source.buildId)
+    $payload = Join-Path $build 'payload'
+    $relative = 'mcp/LLPlayer.Mcp.exe'
+    $exe = Join-Path $payload $relative
+    [IO.Directory]::CreateDirectory((Split-Path -Parent $exe)) | Out-Null
+    [IO.File]::Copy((Join-Path $source.payloadPath $relative), $exe, $false)
+    $entry = @($source.files | Where-Object path -ceq $relative)
+    Assert-True ($entry.Count -eq 1 -and $entry[0].sha256 -ceq (Hash $exe)) 'The Unicode MCP fixture differs from the original payload.'
+    $receipt = Join-Path $build 'receipt.json'
+    Write-Json $receipt ([ordered]@{
+        schema = $source.schema; owner = $source.owner; buildId = $source.buildId
+        buildMode = $source.buildMode; sourceCommit = $source.sourceCommit
+        payloadPath = $payload; files = $entry
+    })
+    $pointer = Join-Path $root 'current.json'
+    Write-Json $pointer ([ordered]@{
+        schema = $source.schema; owner = $source.owner; buildId = $source.buildId
+        buildMode = $source.buildMode; sourceCommit = $source.sourceCommit
+        receiptPath = $receipt; receiptSha256 = (Hash $receipt); workingDirectory = $payload
+    })
+    Invoke-McpLauncher $pointer 'package-a'
+}
 $dotnetRootBefore = [Environment]::GetEnvironmentVariable('DOTNET_ROOT'); $dotnetRootX64Before = [Environment]::GetEnvironmentVariable('DOTNET_ROOT_X64')
 $userDotnetRootBefore = [Environment]::GetEnvironmentVariable('DOTNET_ROOT', 'User'); $userDotnetRootX64Before = [Environment]::GetEnvironmentVariable('DOTNET_ROOT_X64', 'User')
 $machineDotnetRootBefore = [Environment]::GetEnvironmentVariable('DOTNET_ROOT', 'Machine'); $machineDotnetRootX64Before = [Environment]::GetEnvironmentVariable('DOTNET_ROOT_X64', 'Machine')
@@ -415,8 +456,7 @@ $desktop = New-Desktop 'desktop'
 $wpf = Join-Path $desktop 'LLPlayer.lnk'
 Write-File $desktop 'LLPlayer.lnk' 'Original WPF shortcut sentinel'
 $wpfHash = Hash $wpf
-$installName = if ($RetentionAfterThirdRefresh) { 'install ' + [char]0x0416 } else { 'install' }
-$install = Join-Path $work $installName
+$install = Join-Path $work 'install'
 $params = @{ InstallRoot = $install; DesktopPath = $desktop; IconPath = $icon }
 try {
     if ($RetentionAfterThirdRefresh) {
@@ -554,6 +594,7 @@ try {
         Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $install 'builds') -Directory).Count -eq 2) 'Third refresh must retain current plus one fallback (two builds).'
         Assert-True (-not (Test-Path -LiteralPath $firstPayload)) 'The old absolute MCP path still exists after third refresh.'
         Invoke-McpLauncher $third.currentPath 'package-a'
+        Assert-McpUnicodePath $third.receiptPath
         Invoke-McpLauncher (Join-Path $install 'missing.json') -ExpectedFailure 'missing\.json'
         $badModePointer = Join-Path $install 'bad-mode.json'
         $badMode = Read-Json $third.currentPath
