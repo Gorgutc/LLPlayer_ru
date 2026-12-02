@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, rename, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 async function openLock(path) {
@@ -56,5 +56,28 @@ export function createWorkflowStore(directory) {
       } finally { db.exec('ROLLBACK'); }
     } finally { db.close(); }
   }
-  return { read, withLock };
+
+  function withLocks(keys, run) {
+    const ordered = keys.toSorted();
+    const locked = new Map();
+    function next(index) {
+      if (index === ordered.length) return run(locked);
+      const key = ordered[index];
+      return withLock(key, record => {
+        locked.set(key, record);
+        return next(index + 1);
+      });
+    }
+    return next(0);
+  }
+
+  async function* legacyWorkflows() {
+    for (const entry of await readdir(root, { withFileTypes: true })) {
+      if (!entry.isFile() || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json$/.test(entry.name)) continue;
+      const workflow = await read(entry.name.slice(0, -5));
+      if (workflow && workflow.mediaClaimVersion === undefined) yield workflow;
+    }
+  }
+
+  return { read, withLock, withLocks, legacyWorkflows };
 }

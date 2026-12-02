@@ -115,6 +115,7 @@ export function createBrokerStatus({ keyPath, whisperRoutes, fetchImpl = fetch }
     'The broker recovery receipt is outside the original admission');
     if (state.phase !== 'COMPLETE') return null;
     return { batchId, sessionId, status: state.result?.status, files: state.result?.files,
+      submitOutcome: state.submitOutcome, cancelRequested: state.cancelRequested,
       leaseId: state.leaseId, cleanup: state.cleanupProof, restore: state.restoreProof };
   };
 }

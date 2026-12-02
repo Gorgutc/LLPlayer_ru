@@ -24,6 +24,17 @@ test('status reports only a matching in-progress GPU lease as pending and surfac
     },
   });
   assert.equal(await status(binding), null);
+  const cleanupProof = { verified: true, engine: 'llplayer-whisper', notRequired: true };
+  const restoreProof = { verified: true, modelKey: binding.model };
+  response = new Response(JSON.stringify({ externalGpu: {
+    ...state, phase: 'COMPLETE', submitOutcome: 'not_sent', cancelRequested: true,
+    result: { status: 'cancelled', files: [] }, leaseId: 'fixture-lease', cleanupProof, restoreProof,
+  } }));
+  assert.deepEqual(await status(binding), {
+    batchId: binding.batchId, sessionId: binding.sessionId, status: 'cancelled', files: [],
+    leaseId: 'fixture-lease', submitOutcome: 'not_sent', cancelRequested: true,
+    cleanup: cleanupProof, restore: restoreProof,
+  });
   response = new Response(null, { status: 404 });
   await assert.rejects(status(binding), { code: 'gpu_admission_unconfirmed', retryable: true });
   assert.ok(requests.every(request => request.url.pathname === '/admin/external-gpu/whisper-status' &&

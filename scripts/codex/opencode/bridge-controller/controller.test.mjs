@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createBridgeController } from './controller.mjs';
+import { createCpuRoute } from './cpu-route.mjs';
 import { createWorkflowStore } from './journal.mjs';
 import { finishReviewedSrt, publishReviewedSrt } from './review-publication.mjs';
 import { createMediaAccess } from './runtime.mjs';
@@ -46,6 +47,7 @@ async function fixture(t, { sourceCues = source, clientFor = compute => ({ compu
       return { path: expectedPath, sha256: 'b'.repeat(64), cueCount: cues.length };
     },
     async finishReviewed() {},
+    async verifyPublished() {},
     ...overrides,
   };
   return { calls, store: createWorkflowStore(directory),
@@ -56,7 +58,7 @@ test('CPU and GPU choices are explicit and a repeated start retains the same wor
   const f = await fixture(t);
   const first = f.create();
   const cpu = await first.start(request('cpu'), owner);
-  const gpu = await first.start(request('gpu'), owner);
+  const gpu = await first.start({ ...request('gpu'), mediaPaths: ['S:/course/next.mp4'] }, owner);
   assert.deepEqual(f.calls, ['cpu', 'gpu']);
   assert.notEqual(cpu.workflowId, gpu.workflowId);
   assert.deepEqual(await f.create().start(request('cpu'), owner), cpu);
@@ -202,6 +204,76 @@ test('final publication blocks a receipt beside a different input', async t => {
   const result = await f.create().confirm({ workflowId, draftId, expectedRevision: waiting.files[0].reviewRevision }, owner);
   assert.equal(result.status, 'blocked');
   assert.equal(result.files[0].output, undefined);
+});
+
+test('status rechecks the exact published SRT without changing an invalid output or its receipt', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'llplayer-bridge-output-status-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const mediaPath = join(root, 'lesson.mp4');
+  await writeFile(mediaPath, 'separate test media');
+  const f = await fixture(t, { publishReviewed: publishReviewedSrt, finishReviewed: finishReviewedSrt,
+    verifyPublished: undefined });
+  const bridge = f.create();
+  const { workflowId, files: [{ draftId }] } = await bridge.start({
+    ...request('cpu'), mediaPaths: [mediaPath],
+  }, owner);
+  const ref = { workflowId, draftId };
+  const { submit } = await bridge.read({ ...ref, offset: 0 }, owner);
+  submit.translations.forEach(cue => { cue.text = 'Перевод ' + cue.number; });
+  const translated = await bridge.submit(submit, owner);
+  const approval = { ...ref, expectedRevision: translated.files[0].reviewRevision };
+  const completed = await bridge.confirm(approval, owner);
+  const output = completed.files[0].output.path;
+  const stored = await f.store.read(workflowId);
+  const retained = output + '.retained';
+  await rename(output, retained);
+  const restarted = f.create();
+
+  async function expectBlocked(read = () => restarted.status({ workflowId }, owner)) {
+    const result = await read();
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.files[0].error.code, 'subtitle_output_unverified');
+    assert.equal(result.files[0].output, undefined);
+    assert.deepEqual(await f.store.read(workflowId), stored);
+  }
+  await expectBlocked();
+  await expectBlocked(() => restarted.start({ ...request('cpu'), mediaPaths: [mediaPath] }, owner));
+  await expectBlocked(() => restarted.confirm(approval, owner));
+  await expectBlocked(() => restarted.submit(submit, owner));
+  await mkdir(output);
+  await expectBlocked();
+  await rmdir(output);
+  await writeFile(output, 'Different subtitle bytes');
+  await expectBlocked();
+  assert.equal(await readFile(output, 'utf8'), 'Different subtitle bytes');
+  await rm(output);
+  await rename(retained, output);
+  assert.deepEqual(await restarted.status({ workflowId }, owner), completed);
+
+  const expectedOutputSha256 = completed.files[0].output.sha256;
+  const revised = await restarted.edit({ ...approval, expectedOutputSha256,
+    changes: [{ kind: 'update', cueId: source[0].cueId, text: 'Уточнение' }],
+  }, owner);
+  const correction = { ...ref, expectedRevision: revised.files[0].reviewRevision, expectedOutputSha256 };
+  const corrected = await restarted.correct(correction, owner);
+  assert.equal(corrected.status, 'completed');
+  await rename(output, retained);
+  const savedCorrection = await f.store.read(workflowId);
+  const repeated = await restarted.correct(correction, owner);
+  assert.equal(repeated.status, 'blocked');
+  assert.equal(repeated.files[0].error.code, 'subtitle_output_unverified');
+  assert.deepEqual(await f.store.read(workflowId), savedCorrection);
+  await rename(retained, output);
+  assert.deepEqual(await restarted.correct(correction, owner), corrected);
+
+  await f.store.withLock(workflowId, async ({ read, write }) => {
+    const workflow = await read();
+    workflow.files[0].output.cueCount++;
+    await write(workflow);
+  });
+  const mismatched = await restarted.status({ workflowId }, owner);
+  assert.equal(mismatched.files[0].error.code, 'subtitle_output_unverified');
+  assert.equal((await f.store.read(workflowId)).files[0].output.cueCount, completed.files[0].output.cueCount + 1);
 });
 
 test('a saved GPU review uses the local writer after the dedicated host is gone', async t => {
@@ -460,6 +532,36 @@ test('a legacy partial workflow preserves its saved page size, token, offset and
   assert.deepEqual(f.calls, ['cpu']);
 });
 
+test('a resumed child reads the durable cursor after a lost first submit response', async t => {
+  const time = seconds => `00:00:${String(seconds).padStart(2, '0')}.000`;
+  const sourceCues = Array.from({ length: 18 }, (_, index) => ({
+    cueId: `d41fc354-14cb-4852-9ae9-1697317d9a${index.toString(16).padStart(2, '0')}`,
+    start: time(index), end: time(index + 1), text: `Source ${index + 1}`,
+  }));
+  const f = await fixture(t, { sourceCues });
+  const bridge = f.create();
+  const { workflowId, files: [{ draftId, mediaPath }] } = await bridge.start(request('gpu'), owner);
+  const ref = { workflowId, draftId };
+  const { submit } = await bridge.read({ ...ref, offset: 0 }, owner);
+  submit.translations.forEach(cue => { cue.text = 'Перевод ' + cue.number; });
+  await bridge.submit(submit, owner);
+
+  const resumed = f.create();
+  const status = await resumed.status({ workflowId }, owner);
+  assert.equal(status.files[0].mediaPath, mediaPath);
+  assert.equal(status.files[0].draftId, draftId);
+  assert.equal(status.files[0].nextOffset, 16);
+  await assert.rejects(resumed.status({ workflowId }, another), /not available/);
+  const after = await f.store.read(workflowId);
+  assert.deepEqual(await resumed.submit(submit, owner), status);
+  submit.translations[0].text = 'Непринятый текст';
+  await assert.rejects(resumed.submit(submit, owner), /accepted translation/);
+  assert.deepEqual(await f.store.read(workflowId), after);
+  const tail = await resumed.read({ ...ref, offset: status.files[0].nextOffset }, owner);
+  assert.deepEqual(tail.cues.map(cue => cue.number), [17, 18]);
+  assert.deepEqual(f.calls, ['gpu']);
+});
+
 test('submission and edit reject oversized UTF-8 or escaped cue text before writing or advancing', async t => {
   const f = await fixture(t);
   const bridge = f.create();
@@ -524,11 +626,202 @@ test('the same workflow serializes across stores while an unavailable GPU never 
   await entered.promise;
   try {
     assert.equal((await f.create().start(request('gpu'), owner)).status, 'busy');
-  } finally { release.resolve(); }
+  } finally {
+    release.resolve();
+    await first;
+  }
   const blocked = await first;
   assert.equal(blocked.status, 'blocked');
   assert.equal(blocked.files[0].status, 'blocked');
   assert.deepEqual(f.calls, []);
+});
+
+test('canonical media claims survive an ambiguous admission without reserving unrelated files in another batch', async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const lesson = 'S:/course/lesson.mp4';
+  const next = 'S:/course/next.mp4';
+  const calls = [];
+  const f = await fixture(t, {
+    async inspectMedia(mediaPath) {
+      return { mediaPath: mediaPath.replace('alias.mp4', 'lesson.mp4'), sourceRevision: 'e'.repeat(64) };
+    },
+    routes: { gpu: { async recognize(workflow, save) {
+      calls.push(workflow.files.map(file => file.mediaPath));
+      if (calls.length === 1) {
+        await save({ admitted: 'original' });
+        entered.resolve();
+        await release.promise;
+        throw Object.assign(Error('Original admission uncertain'), { code: 'admission_unconfirmed' });
+      }
+      if (workflow.sessionId === owner.sessionID) {
+        assert.deepEqual(workflow.routeState, { admitted: 'original' });
+      }
+      return { files: workflow.files.map(({ mediaPath }) => ({ mediaPath,
+        error: { code: 'no_text_cues', message: 'No recognized cues' } })) };
+    } } },
+  });
+  const first = f.create().start(request('gpu'), owner);
+  await entered.promise;
+  try {
+    const overlap = await f.create().start({ ...request('gpu'), mediaPaths: ['S:/course/alias.mp4', next] }, another);
+    assert.equal(overlap.error?.code, 'media_workflow_active');
+    assert.deepEqual(calls, [[lesson]]);
+  } finally {
+    release.resolve();
+    await first;
+  }
+  const original = await first;
+  assert.equal(original.error.code, 'admission_unconfirmed');
+  const separate = await f.create().start({ ...request('gpu'), mediaPaths: [next] }, another);
+  assert.equal(separate.files[0].error.code, 'no_text_cues');
+  const blocked = await f.create().start({ ...request('gpu'), mediaPaths: [lesson] }, another);
+  assert.equal(blocked.error?.code, 'media_workflow_active');
+  const settled = await f.create().status({ workflowId: original.workflowId }, owner);
+  assert.equal(settled.files[0].error.code, 'no_text_cues');
+  const retry = await f.create().status({ workflowId: blocked.workflowId }, another);
+  assert.equal(retry.files[0].error.code, 'no_text_cues');
+  assert.deepEqual(calls, [[lesson], [next], [lesson], [lesson]]);
+});
+
+test('pre-upgrade drafts remain inspectable and only settled files can be reclaimed', async t => {
+  const f = await fixture(t);
+  const workflowId = 'c0d89309-7cac-4e8d-aec8-24e7e5ea465b';
+  const draftId = '7ee351af-1263-4adf-8494-4d19d238d7b4';
+  const [mediaPath] = request('cpu').mediaPaths;
+  const completedPath = 'S:/course/next.mp4';
+  await f.store.withLock(workflowId, ({ write }) => write({
+    workflowId, sessionId: owner.sessionID, compute: 'cpu', targetLanguage: 'ru',
+    recognized: true, status: 'awaitingTranslation', tokenKey: 'b'.repeat(64), files: [{
+      mediaPath, sourceRevision: 'e'.repeat(64), draftId, status: 'awaitingTranslation', nextOffset: 0, accepted: [],
+      draft: { mediaPath, targetLanguage: 'ru', jobId: '03818416-0834-4d06-9db7-6aad30f9ecfc',
+        documentId: '22d381db-167b-413f-b1d7-4db9836dce20', revision: 'a'.repeat(64),
+        totalCount: source.length, sourceCues: source },
+    }, {
+      mediaPath: completedPath, sourceRevision: 'e'.repeat(64), status: 'completed',
+      output: { path: 'S:/course/next.ru.srt', sha256: 'a'.repeat(64), cueCount: 2 },
+    }],
+  }));
+  const competing = await f.create().start(request('gpu'), another);
+  assert.equal(competing.error?.code, 'media_workflow_active');
+  assert.deepEqual(f.calls, []);
+  const bridge = f.create();
+  const legacy = await bridge.status({ workflowId }, owner);
+  assert.equal(legacy.files[0].draftId, draftId);
+  assert.equal(legacy.files[1].status, 'completed');
+  const separate = await bridge.start({ ...request('gpu'), mediaPaths: [completedPath] }, another);
+  assert.equal(separate.files[0].status, 'awaitingTranslation');
+  assert.deepEqual((await bridge.status({ workflowId }, owner)).files[1], legacy.files[1]);
+  const ref = { workflowId, draftId };
+  const page = await bridge.read({ ...ref, offset: 0 }, owner);
+  const translated = await bridge.submit({ ...ref, ...page.submit,
+    translations: page.submit.translations.map(cue => ({ ...cue, text: 'Текст ' + cue.number })),
+  }, owner);
+  const edited = await bridge.edit({ ...ref, expectedRevision: translated.files[0].reviewRevision,
+    changes: source.map(cue => ({ kind: 'remove', cueId: cue.cueId })) }, owner);
+  const settled = await bridge.confirm({ ...ref, expectedRevision: edited.files[0].reviewRevision }, owner);
+  assert.equal(settled.files[0].status, 'noSpeech');
+  assert.equal((await f.create().status({ workflowId: competing.workflowId }, another)).status, 'awaitingTranslation');
+  assert.deepEqual(f.calls, ['gpu', 'gpu']);
+});
+
+test('only an explicitly started replacement can claim a source after its original GPU request was proved not sent', async t => {
+  const calls = [];
+  const f = await fixture(t, { routes: { gpu: { async recognize(workflow, save) {
+    calls.push([workflow.sessionId, workflow.routeState ? 'status' : 'start']);
+    if (!workflow.routeState) {
+      await save({ phase: 'admission_pending' });
+      return { pending: true };
+    }
+    return { files: [{ mediaPath: workflow.files[0].mediaPath,
+      error: { code: 'gpu_submit_not_sent', message: 'Dispatch did not begin', retryable: true } }] };
+  } } } });
+  const input = request('gpu');
+  const bridge = f.create();
+  const original = await bridge.start(input, owner);
+  assert.equal(original.status, 'recognizing');
+
+  const fenced = await bridge.start(input, another);
+  assert.equal(fenced.error.code, 'media_workflow_active');
+  const proved = await bridge.status({ workflowId: original.workflowId }, owner);
+  assert.equal(proved.files[0].status, 'needsReview');
+  assert.equal(proved.files[0].error.code, 'gpu_submit_not_sent');
+  assert.equal(proved.files[0].error.retryable, true);
+  assert.equal(proved.files[0].draftId, undefined);
+  const before = await f.store.read(original.workflowId);
+  assert.deepEqual(await f.create().start(input, owner), proved);
+
+  const replacement = { sessionID: 'ses_explicit_replacement' };
+  assert.equal((await f.create().start(input, replacement)).status, 'recognizing');
+  assert.equal((await f.create().status({ workflowId: fenced.workflowId }, another)).error.code, 'media_workflow_active');
+  assert.deepEqual(calls, [[owner.sessionID, 'start'], [owner.sessionID, 'status'], [replacement.sessionID, 'start']]);
+  assert.deepEqual(await f.store.read(original.workflowId), before);
+});
+
+test('conflicting legacy owners can read their exact admitted CPU jobs without dispatching an unacknowledged job', async t => {
+  const [mediaPath] = request('cpu').mediaPaths;
+  const sourceRecord = { mediaPath, sourceRevision: 'e'.repeat(64) };
+  const documentId = '22d381db-167b-413f-b1d7-4db9836dce20';
+  const readbacks = [];
+  const cpu = createCpuRoute({
+    async connect() { return { identity: 'old-cpu', call() {} }; },
+    createClient: () => ({
+      async probe() { assert.fail('Recovery must not probe or prepare another job'); },
+      async attachRecognition(entry) {
+        assert.ok(entry.jobId, 'Recovery must not send an unacknowledged request');
+        readbacks.push(entry.jobId);
+        return { jobId: entry.jobId, status: 'awaitingTranslation', value: { documentId, revision: 'a'.repeat(64),
+          totalCount: source.length, targetLanguage: 'ru' } };
+      },
+      async readDraft() {
+        return { documentId, revision: 'a'.repeat(64), totalCount: source.length, targetLanguage: 'ru', cues: source };
+      },
+    }),
+  });
+  const f = await fixture(t, { routes: { cpu } });
+  const bindings = [
+    { workflowId: '4aba6c6e-ac5d-4c62-9aa3-2048c8c0b42b', jobId: '03818416-0834-4d06-9db7-6aad30f9ecfc', context: owner },
+    { workflowId: 'b6bf0241-4c31-43c6-b926-529cab8cd861', jobId: '1a8da4cb-4558-4041-9ae4-2dbb08e0c5ad', context: another },
+    { workflowId: 'd0ae2136-d7a1-4f4f-b1d6-99829a0bc168', jobId: null, context: { sessionID: 'ses_ambiguous' } },
+  ];
+  for (const { workflowId, context, jobId } of bindings) {
+    await f.store.withLock(workflowId, ({ write }) => write({
+      workflowId, sessionId: context.sessionID, compute: 'cpu', targetLanguage: 'ru', recognized: false,
+      status: 'recognizing', tokenKey: 'b'.repeat(64), files: [{ ...sourceRecord, status: 'recognizing' }],
+      routeState: { profileIdentity: 'old-cpu', entries: [{ source: sourceRecord, request: { body: 'saved' }, jobId, outcome: null }] },
+    }));
+  }
+  const bridge = f.create();
+  const ambiguous = bindings[2];
+  assert.equal((await bridge.status({ workflowId: ambiguous.workflowId }, ambiguous.context)).error.code, 'media_workflow_active');
+  assert.deepEqual(readbacks, []);
+  for (const { workflowId, context, jobId } of bindings.slice(0, 2)) {
+    const recovered = await bridge.status({ workflowId }, context);
+    assert.equal(recovered.files[0].status, 'awaitingTranslation', JSON.stringify(recovered.error));
+    assert.ok(recovered.files[0].draftId);
+    assert.equal((await f.store.read(workflowId)).files[0].draft.jobId, jobId);
+  }
+  assert.deepEqual(readbacks, bindings.slice(0, 2).map(item => item.jobId));
+  assert.equal((await bridge.status({ workflowId: ambiguous.workflowId }, ambiguous.context)).error.code, 'media_workflow_active');
+
+  const mixed = { workflowId: '79f94983-6959-4043-a9bf-4603ccb177f7', sessionID: 'ses_mixed_legacy' };
+  const mixedJob = 'ea75421c-ec6a-4fdc-849c-ffd39263219e';
+  const next = { ...sourceRecord, mediaPath: 'S:/course/next.mp4' };
+  await f.store.withLock(mixed.workflowId, ({ write }) => write({
+    workflowId: mixed.workflowId, sessionId: mixed.sessionID, compute: 'cpu', targetLanguage: 'ru', recognized: false,
+    status: 'recognizing', tokenKey: 'b'.repeat(64),
+    files: [sourceRecord, next].map(file => ({ ...file, status: 'recognizing' })),
+    routeState: { profileIdentity: 'old-cpu', entries: [
+      { source: sourceRecord, request: { body: 'saved' }, jobId: mixedJob, outcome: null },
+      { source: next, request: null, jobId: null, outcome: null },
+    ] },
+  }));
+  const checked = await f.create().status({ workflowId: mixed.workflowId }, mixed);
+  assert.equal(checked.error.code, 'media_workflow_active');
+  const saved = await f.store.read(mixed.workflowId);
+  assert.equal(saved.routeState.entries[0].outcome.draft.jobId, mixedJob);
+  assert.equal(saved.routeState.entries[1].request, null);
+  assert.deepEqual(readbacks, [...bindings.slice(0, 2).map(item => item.jobId), mixedJob]);
 });
 
 test('verbose source gets a stable smaller page below the tool output budget', async t => {

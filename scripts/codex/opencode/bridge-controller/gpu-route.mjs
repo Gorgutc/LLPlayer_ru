@@ -75,10 +75,19 @@ function verifyTerminal(settlement, journal, state) {
   if (!settlement || settlement.batchId !== state.batchId || settlement.sessionId !== state.sessionId ||
     !['success', 'failed', 'cancelled'].includes(settlement.status) ||
     typeof settlement.leaseId !== 'string' || !settlement.leaseId ||
+    state.terminalLeaseId != null &&
+      (settlement.leaseId !== state.terminalLeaseId || settlement.submitOutcome !== state.submitOutcome) ||
     settlement.cleanup?.verified !== true || settlement.cleanup.engine !== 'llplayer-whisper' ||
-    settlement.cleanup.nativeFree !== true || settlement.cleanup.drainVerified !== true ||
     settlement.restore?.verified !== true || settlement.restore.modelKey !== state.model)
-    throw unsettled('GPU cleanup, worker drain, and exact model restore are unconfirmed.');
+    throw unsettled('GPU cleanup and exact model restore are unconfirmed.');
+  if (settlement.submitOutcome === 'not_sent') {
+    if (settlement.status !== 'cancelled' || settlement.cancelRequested !== true ||
+      settlement.cleanup.notRequired !== true || !Array.isArray(settlement.files) || settlement.files.length !== 0)
+      throw unsettled('The broker did not prove the batch was cancelled before dispatch.');
+    return;
+  }
+  if (settlement.cleanup.nativeFree !== true || settlement.cleanup.drainVerified !== true)
+    throw unsettled('The dedicated GPU worker drain is unconfirmed.');
   const expected = state.plan.files;
   const cancelled = settlement.status === 'cancelled';
   const workerError = typeof journal?.error === 'string' && journal.error.length > 0;
@@ -198,7 +207,14 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       let journal;
       try {
         settlement = firstAttempt ? await broker.run(brokerBinding) : await broker.status(brokerBinding);
-        if (settlement) journal = await readBrokerJournal(brokerBinding);
+        // The installed batch client can return a terminal receipt without the dispatch outcome.
+        if (firstAttempt && settlement?.cleanup?.notRequired === true && settlement.submitOutcome === undefined) {
+          const terminal = await broker.status(brokerBinding);
+          if (!terminal || terminal.leaseId !== settlement.leaseId)
+            throw unsettled('The original GPU lease outcome could not be confirmed.');
+          settlement = terminal;
+        }
+        if (settlement && settlement.submitOutcome !== 'not_sent') journal = await readBrokerJournal(brokerBinding);
       } catch (cause) {
         if (!firstAttempt && cause?.code === 'gpu_admission_unconfirmed') throw cause;
         throw unsettled('The original GPU batch could not be read back. Keep its saved admission and inspect it before retry.');
@@ -212,6 +228,22 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
         },
       };
       verifyTerminal(settlement, journal, state);
+      if (settlement.submitOutcome === 'not_sent') {
+        await save({ ...state, phase: 'settled', submitOutcome: settlement.submitOutcome,
+          terminalLeaseId: settlement.leaseId, terminalFiles: [] });
+        return {
+          files: files.map(({ mediaPath }) => ({
+            mediaPath,
+            error: {
+              code: 'gpu_submit_not_sent',
+              message: 'The broker verified this batch was cancelled before dispatch and restored the inference route. Retry once from one new child in the same parent session.',
+              retryable: true,
+            },
+          })),
+          cleanup: settlement.cleanup,
+          restore: settlement.restore,
+        };
+      }
       const outcomes = [];
       for (const file of settlement.files) {
         if (interruptedJob(file)) {

@@ -63,6 +63,14 @@ function verifyContent(file, expectedSha, count) {
   }), 'The reviewed SRT structure or cue count changed');
 }
 
+export async function verifyPublishedSrt(mediaPath, receipt) {
+  const expectedPath = join(dirname(mediaPath), parse(mediaPath).name + '.ru.srt');
+  need(typeof receipt?.path === 'string' && samePath(receipt.path, expectedPath) &&
+    digest.test(receipt.sha256 ?? '') && Number.isSafeInteger(receipt.cueCount) && receipt.cueCount > 0 &&
+    samePath(mediaPath, await realpath(mediaPath)), 'The published SRT receipt does not identify this source');
+  verifyContent(await inspect(expectedPath), receipt.sha256, receipt.cueCount);
+}
+
 async function stagePath({ mediaPath, expectedPath, requestId }) {
   need(typeof mediaPath === 'string' && isAbsolute(mediaPath) && typeof expectedPath === 'string' && isAbsolute(expectedPath) &&
     id.test(requestId ?? '') && samePath(mediaPath, await realpath(mediaPath)), 'Expected an exact physical media path and approved review request');
