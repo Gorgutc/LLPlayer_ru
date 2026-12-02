@@ -345,9 +345,21 @@ internal static class McpFixture {
         var stdin = new StreamReader(Console.OpenStandardInput(), encoding, false);
         var stdout = new StreamWriter(Console.OpenStandardOutput(), encoding) { AutoFlush = true };
         const string probe = "\u0416\u5B57";
-        string request = stdin.ReadLine();
-        if (request != "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"probe\":\"" + probe + "\"}}"
-            || Environment.GetEnvironmentVariable("LLPLAYER_MCP_FIXTURE") != "inherited") return 2;
+        string request;
+        try { request = stdin.ReadLine(); }
+        catch (DecoderFallbackException) {
+            Console.Error.WriteLine("MCP fixture stdin was not UTF-8.");
+            return 2;
+        }
+        if (request != "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"probe\":\"" + probe + "\"}}") {
+            string prefix = String.IsNullOrEmpty(request) ? "empty input" : "U+" + ((int)request[0]).ToString("X4");
+            Console.Error.WriteLine("MCP fixture rejected initialize. First input character: " + prefix);
+            return 2;
+        }
+        if (Environment.GetEnvironmentVariable("LLPLAYER_MCP_FIXTURE") != "inherited") {
+            Console.Error.WriteLine("MCP fixture did not inherit the expected environment.");
+            return 3;
+        }
         stdout.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"build\":\"BUILD_NAME\",\"probe\":\"" + probe + "\"}}");
         Console.Error.WriteLine("BUILD_NAME diagnostic");
         string exitCode = stdin.ReadLine();
@@ -378,8 +390,16 @@ function Invoke-McpLauncher([string]$Pointer, [string]$ExpectedPackage, [int]$Ex
     $start.StandardOutputEncoding = $utf8
     $start.StandardErrorEncoding = $utf8
     $start.EnvironmentVariables['LLPLAYER_MCP_FIXTURE'] = 'inherited'
-    $process = [Diagnostics.Process]::Start($start)
+    # Framework Process creates and auto-flushes the redirected stdin writer during Start.
+    # Use BOM-free encoding before its writer touches the raw pipe.
+    $previousInputEncoding = [Console]::InputEncoding
     try {
+        [Console]::InputEncoding = $utf8
+        $process = [Diagnostics.Process]::Start($start)
+    }
+    finally { [Console]::InputEncoding = $previousInputEncoding }
+    try {
+        Assert-True ($process.StandardInput.Encoding.GetPreamble().Length -eq 0) 'The test driver redirected stdin with a Unicode preamble.'
         $stderr = $process.StandardError.ReadToEndAsync()
         if ($ExpectedPackage) {
             $probe = [string][char]0x0416 + [char]0x5B57
@@ -391,8 +411,9 @@ function Invoke-McpLauncher([string]$Pointer, [string]$ExpectedPackage, [int]$Ex
             $stdin.Flush()
             Assert-True ($firstLine.Wait(15000)) 'MCP stdout blocked while stdin remained open.'
             if ($null -eq $firstLine.Result) {
+                $earlyExit = if ($process.WaitForExit(1000)) { $process.ExitCode } else { 'still running' }
                 $earlyDiagnostic = if ($stderr.Wait(1000)) { $stderr.Result.Trim() }
-                throw "MCP launcher produced no response. $earlyDiagnostic"
+                throw "MCP launcher produced no response (exit: $earlyExit). $earlyDiagnostic"
             }
             $expected = '{"jsonrpc":"2.0","id":1,"result":{"build":"' + $ExpectedPackage + '","probe":"' + $probe + '"}}'
             Assert-True ($firstLine.Result -ceq $expected) "MCP selected the wrong package or changed stdout: $($firstLine.Result)"
@@ -416,7 +437,7 @@ function Invoke-McpLauncher([string]$Pointer, [string]$ExpectedPackage, [int]$Ex
         }
     }
     finally {
-        if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+        if (-not $process.HasExited) { $process.Kill(); [void]$process.WaitForExit(5000) }
         $process.Dispose()
     }
 }
