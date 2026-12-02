@@ -68,6 +68,183 @@ test('CPU and GPU choices are explicit and a repeated start retains the same wor
   assert.equal(Object.hasOwn(cpu.files[0], 'jobId'), false);
 });
 
+test('foreign text blocks publication until the exact cue is fixed and its current revision reread', async t => {
+  const f = await fixture(t);
+  const bridge = f.create();
+  const { workflowId, files: [{ draftId }] } = await bridge.start(request('cpu'), owner);
+  const draft = { workflowId, draftId };
+  const ref = { ...draft, offset: 0 };
+  const { pageToken } = await bridge.read(ref, owner);
+  const submitted = await bridge.submit({ ...ref, pageToken, translations: [
+    { number: 1, text: 'Мы можем 我们可以 продолжить.' }, { number: 2, text: 'Откройте Bone Collections.' },
+  ] }, owner);
+  const cueId = source[0].cueId;
+  const [submittedFile] = submitted.files;
+  const first = await bridge.review(ref, owner);
+  assert.equal(first.revision, submittedFile.reviewRevision);
+  const bad = { cueId, number: 1, offset: 0, start: 0, end: 1000, issue: 'unexplained_cjk' };
+  assert.deepEqual(first.languageIssues, [bad]);
+  function expectIssue(issue) {
+    return error => error.code === 'subtitle_language_review_required' &&
+      error.details.issues.some(finding => finding.cueId === cueId && finding.issue === issue);
+  }
+  const approve = expectedRevision => f.create().confirm({ ...draft, expectedRevision }, owner);
+  await assert.rejects(approve(first.revision), expectIssue('unexplained_cjk'));
+  await assert.rejects(bridge.edit({ ...draft, expectedRevision: first.revision,
+    changes: [{ kind: 'remove', cueId }],
+  }, owner), expectIssue('unexplained_cjk'));
+  const edited = await bridge.edit({ ...draft, expectedRevision: first.revision,
+    changes: [{ kind: 'update', cueId, text: 'Мы можем продолжить.' }],
+  }, owner);
+  let editedRevision = edited.files[0].reviewRevision;
+  await assert.rejects(approve(editedRevision), expectIssue('readback_required'));
+  await bridge.review({ ...draft, offset: 1 }, owner);
+  await assert.rejects(approve(editedRevision), expectIssue('readback_required'));
+  const clean = await f.create().review(ref, owner);
+  assert.equal(clean.languageIssues, undefined);
+  assert.deepEqual(clean.recheckedCueIds, [cueId]);
+  await assert.rejects(bridge.edit({ ...draft, expectedRevision: editedRevision,
+    changes: [{ kind: 'remove', cueId }],
+  }, owner), expectIssue('readback_required'));
+  assert.deepEqual(clean.cues.map(({ cueId, start, end }) => [cueId, start, end]), [
+    [cueId, 0, 1000], [source[1].cueId, 1000, 2000],
+  ]);
+  const held = await f.create().hold({ ...draft, reason: 'Повторная сверка' }, owner);
+  editedRevision = held.files[0].reviewRevision;
+  await assert.rejects(approve(editedRevision), expectIssue('readback_required'));
+  await f.create().review(ref, owner);
+  assert.deepEqual(f.calls, ['cpu']);
+  const done = await approve(editedRevision);
+  assert.equal(done.files[0].status, 'completed');
+  assert.deepEqual(f.calls, ['cpu', ['publish reviewed', [
+    { cueId, start: 0, end: 1000, text: 'Мы можем продолжить.' },
+    { cueId: source[1].cueId, start: 1000, end: 2000, text: 'Откройте Bone Collections.' },
+  ]]]);
+  assert.deepEqual(await approve(editedRevision), done);
+});
+
+test('a later SHA-bound correction can remove a repaired cue from a completed revision', async t => {
+  const f = await fixture(t, {
+    async publishReviewed({ cues, expectedPath, previousSha256 }) {
+      return { path: expectedPath, sha256: (previousSha256 ? 'c' : 'b').repeat(64), cueCount: cues.length,
+        ...(previousSha256 ? { previousSha256 } : {}) };
+    },
+  });
+  const bridge = f.create();
+  const { workflowId, files: [{ draftId }] } = await bridge.start(request('cpu'), owner);
+  const draft = { workflowId, draftId };
+  const ref = { ...draft, offset: 0 };
+  const { pageToken } = await bridge.read(ref, owner);
+  const submitted = await bridge.submit({ ...ref, pageToken, translations: [
+    { number: 1, text: 'Первый 我们可以' }, { number: 2, text: 'Второй' },
+  ] }, owner);
+  const cueId = source[0].cueId;
+  const repaired = await bridge.edit({ ...draft, expectedRevision: submitted.files[0].reviewRevision,
+    changes: [{ kind: 'update', cueId, text: 'Первый' }],
+  }, owner);
+  await bridge.review(ref, owner);
+  const expectedRevision = repaired.files[0].reviewRevision;
+  const published = await bridge.confirm({ ...draft, expectedRevision }, owner);
+  const expectedOutputSha256 = published.files[0].output.sha256;
+  const removal = { ...draft, expectedRevision, expectedOutputSha256, changes: [{ kind: 'remove', cueId }] };
+  await assert.rejects(f.create().edit({ ...removal, expectedOutputSha256: 'f'.repeat(64) }, owner), /SHA-256/);
+  const correction = await f.create().edit(removal, owner);
+  assert.equal(correction.files[0].status, 'awaitingReview');
+  const removed = await f.create().correct({ ...draft, expectedOutputSha256,
+    expectedRevision: correction.files[0].reviewRevision,
+  }, owner);
+  assert.equal(removed.files[0].output.previousSha256, expectedOutputSha256);
+  assert.equal(removed.files[0].output.cueCount, 1);
+});
+
+test('language check preserves an exact CJK source token and blocks fragments, variants and bidi controls', async t => {
+  const sourceCues = [
+    { ...source[0], text: 'Use Adobe and 東京メニュー.' },
+    { ...source[1], text: 'Keep 東京メニュー \u202e in the note.' },
+    { ...source[1], cueId: 'd41fc354-14cb-4852-9ae9-1697317d9ac2', text: 'Read 葛\u{e0100}.' },
+  ];
+  const f = await fixture(t, { sourceCues });
+  const bridge = f.create();
+  const { workflowId, files: [{ draftId }] } = await bridge.start(request('cpu'), owner);
+  const draft = { workflowId, draftId };
+  const ref = { ...draft, offset: 0 };
+  const { pageToken } = await bridge.read(ref, owner);
+  await bridge.submit({ ...ref, pageToken, translations: [
+    { number: 1, text: 'Откройте Adobe и 東京メニュー.' }, { number: 2, text: 'Проверьте 東京 \u202e.' },
+    { number: 3, text: 'Прочитайте 葛\u{e0101}.' },
+  ] }, owner);
+  const viewed = await bridge.review(ref, owner);
+  assert.deepEqual(viewed.languageIssues.map(({ cueId, issue }) => [cueId, issue]), [
+    [source[1].cueId, 'unexplained_cjk'], [source[1].cueId, 'bidi_control'],
+    [sourceCues[2].cueId, 'unexplained_cjk'],
+  ]);
+  await assert.rejects(bridge.confirm({ ...draft, expectedRevision: viewed.revision }, owner),
+    { code: 'subtitle_language_review_required' });
+  assert.deepEqual(f.calls, ['cpu']);
+});
+
+test('status after a restart does not start publication from an older approval containing an insertion', async t => {
+  const f = await fixture(t);
+  const bridge = f.create();
+  const { workflowId, files: [{ draftId }] } = await bridge.start(request('gpu'), owner);
+  const ref = { workflowId, draftId, offset: 0 };
+  const { pageToken } = await bridge.read(ref, owner);
+  await bridge.submit({ ...ref, pageToken, translations: [
+    { number: 1, text: 'Первый 한국어' }, { number: 2, text: 'Второй' },
+  ] }, owner);
+  await f.store.withLock(workflowId, async ({ read, write }) => {
+    const workflow = await read();
+    const [file] = workflow.files;
+    file.status = 'publishing';
+    file.review.approvedRevision = file.review.revision;
+    file.review.requestId = '1ed69644-bf29-4ce9-9ca4-29e6c08c20fe';
+    await write(workflow);
+  });
+  const afterRestart = await f.create().status({ workflowId }, owner);
+  assert.equal(afterRestart.files[0].status, 'needsReview');
+  assert.equal(afterRestart.files[0].error.code, 'subtitle_language_review_required');
+  assert.equal(afterRestart.files[0].output, undefined);
+  assert.deepEqual(f.calls, ['gpu']);
+});
+
+test('a language issue in a correction leaves the published receipt until the fixed cue is reread', async t => {
+  const f = await fixture(t, {
+    async publishReviewed({ cues, expectedPath, previousSha256 }) {
+      f.calls.push(cues.map(cue => cue.text));
+      return { path: expectedPath, sha256: (previousSha256 ? 'c' : 'b').repeat(64), cueCount: cues.length,
+        ...(previousSha256 ? { previousSha256 } : {}) };
+    },
+  });
+  const bridge = f.create();
+  const { workflowId, files: [{ draftId }] } = await bridge.start(request('cpu'), owner);
+  const draft = { workflowId, draftId };
+  const ref = { ...draft, offset: 0 };
+  const { pageToken } = await bridge.read(ref, owner);
+  const accepted = await bridge.submit({ ...ref, pageToken, translations: [
+    { number: 1, text: 'Первый' }, { number: 2, text: 'Второй' },
+  ] }, owner);
+  const expectedRevision = accepted.files[0].reviewRevision;
+  const published = await bridge.confirm({ ...draft, expectedRevision }, owner);
+  const previous = published.files[0].output;
+  const cueId = source[0].cueId;
+  const edit = (revision, text) => f.create().edit({
+    ...draft, expectedRevision: revision, expectedOutputSha256: previous.sha256,
+    changes: [{ kind: 'update', cueId, text }],
+  }, owner);
+  const correct = revision => f.create().correct({
+    ...draft, expectedRevision: revision, expectedOutputSha256: previous.sha256,
+  }, owner);
+  const dirty = (await edit(expectedRevision, 'Первая правка \u2066')).files[0].reviewRevision;
+  await assert.rejects(correct(dirty), { code: 'subtitle_language_review_required' });
+  assert.deepEqual((await f.create().status({ workflowId }, owner)).files[0].output, previous);
+  const clean = (await edit(dirty, 'Первая правка')).files[0].reviewRevision;
+  await assert.rejects(correct(clean), error => error.details?.issues[0]?.issue === 'readback_required');
+  assert.deepEqual(f.calls, ['cpu', ['Первый', 'Второй']]);
+  assert.deepEqual((await f.create().review(ref, owner)).recheckedCueIds, [cueId]);
+  assert.equal((await correct(clean)).files[0].output.sha256, 'c'.repeat(64));
+  assert.deepEqual(f.calls, ['cpu', ['Первый', 'Второй'], ['Первая правка', 'Второй']]);
+});
+
 test('a recovered GPU workflow keeps ready pages usable and singles out the sources that need another run', async t => {
   let calls = 0;
   const f = await fixture(t, { routes: { gpu: { async recognize(workflow) {

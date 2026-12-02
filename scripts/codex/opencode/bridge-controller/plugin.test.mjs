@@ -65,6 +65,23 @@ test('returns actionable page validation details from the tool boundary', async 
     { error: { code: 'invalid_translation_page', message: 'Fill the specified translations', details } });
 });
 
+test('returns the subtitle language finding from the confirmation tool as structured data', async () => {
+  const tools = new Map();
+  const code = 'subtitle_language_review_required';
+  const message = 'Fix and reread the affected subtitle cue.';
+  const details = { revision: 'a'.repeat(64), issueCount: 1, issues: [{
+    cueId: '6ebecbc1-3c93-4986-8b33-266a99357a41', number: 5, offset: 4, issue: 'readback_required',
+  }] };
+  setupBridge({
+    location: { directory: process.cwd() }, session: { hook() {} },
+    tool: { transform: call => call({ add: tool => tools.set(tool.name, tool) }) },
+  }, { loadController: async () => ({
+    confirm() { throw Object.assign(new Error(message), { code, details }); },
+  }) });
+  const answer = await tools.get('llplayer_bridge_confirm').execute({}, { sessionID: 'ses_test' });
+  assert.deepEqual(JSON.parse(answer.content), { error: { code, message, details } });
+});
+
 test('published correction checks native approval for this call before invoking the controller', async () => {
   const tools = new Map();
   const requests = [];

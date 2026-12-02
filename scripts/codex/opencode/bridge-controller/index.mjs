@@ -32,7 +32,7 @@ const operations = [
       })} })],
   ['hold', 'Hold an unpublished draft for separate review when source quality is insufficient.',
     object({ ...draftRef, reason:{type:'string', minLength:1, maxLength:400} })],
-  ['review', 'Read the full translated draft in order, including any edits, timestamps and the revision to confirm.',
+  ['review', 'Read the translated draft in order, including language issues by cueId. A full corrected cue read is recorded against the current revision.',
     object({ ...draftRef, offset }, { textOffset:{ ...offset, description:'Only pass this when the previous page returns nextTextOffset.' } })],
   ['edit', 'Apply verified text, time, insertion, or removal changes to the expected review revision.',
     object({ ...draftRef, expectedRevision: revision,
@@ -141,7 +141,9 @@ export function setupBridge(ctx, {
             const value = await controller[action](args, { sessionID, signal, nativeRoute, verifyRequestedModel });
             return { content: JSON.stringify(value) };
           } catch (error) {
-            if (action !== 'submit' || error?.code !== 'invalid_translation_page' || !error.details) throw error;
+            const pageError = action === 'submit' && error?.code === 'invalid_translation_page';
+            const languageError = error?.code === 'subtitle_language_review_required';
+            if ((!pageError && !languageError) || !error.details) throw error;
             return { content: JSON.stringify({ error: { code: error.code, message: error.message, details: error.details } }) };
           }
         },
