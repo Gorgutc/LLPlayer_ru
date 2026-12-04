@@ -203,6 +203,20 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
         batchId: state.batchId, sessionId: state.sessionId, provider: state.provider, model: state.model,
         expectedPlanDigest: state.planDigest, signal: context?.signal,
       };
+      if (firstAttempt) {
+        // The GPU batch is long-running. Start it detached and return pending;
+        // the same workflow status polls the broker receipt. This keeps the MCP
+        // start call from cancelling the lease when its own request finishes.
+        broker.run({ ...brokerBinding, signal: undefined }).catch(() => {});
+        return {
+          pending: true,
+          error: {
+            code: 'gpu_recognition_pending',
+            message: 'The GPU batch is running. Check the same workflow status again for its terminal receipt.',
+            retryable: false,
+          },
+        };
+      }
       let settlement;
       let journal;
       try {
