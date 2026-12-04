@@ -171,6 +171,45 @@ export function createBridgeController({
     return legacyMedia;
   }
 
+  function holderFile(holder, path) {
+    return holder?.files?.find(file => typeof file.mediaPath === 'string' && keyPath(file.mediaPath) === path);
+  }
+
+  // A saved GPU admission may already be terminal in the broker while its journal
+  // still says "recognizing". Reconcile the exact recorded owner read-only; never
+  // use the caller session. A terminal batch releases the claim for a separate retry.
+  async function reconcileHolder(workflowId, path) {
+    const route = routes?.gpu;
+    if (typeof route?.reconcile !== 'function') return null;
+    const result = await store.withLock(workflowId, async ({ read, write }) => {
+      const holder = await read();
+      if (holder?.workflowId !== workflowId || holder.compute !== 'gpu' || holder.recognized ||
+        holder.routeState?.phase !== 'admission_pending') return null;
+      const file = holderFile(holder, path);
+      if (!file || !holdsMedia(holder, file)) return holder;
+      let reconciled;
+      try { reconciled = await route.reconcile(holder); }
+      catch { return null; }
+      if (!reconciled?.settlement) return null;
+      for (const item of holder.files) {
+        if (item.status !== 'recognizing') continue;
+        item.status = 'needsReview';
+        item.error = {
+          code: 'gpu_recognition_not_completed',
+          message: 'The GPU batch ended before recognition finished for this source. Retry this source separately.',
+          retryable: true,
+        };
+      }
+      holder.recognized = true;
+      holder.routeState = { ...holder.routeState, phase: 'settled', terminalFiles: reconciled.settlement.files };
+      holder.error = undefined;
+      holder.status = summary(holder).status;
+      await write(holder);
+      return holder;
+    });
+    return result?.busy ? null : result;
+  }
+
   async function claimMedia(workflow, files, prepare) {
     const sources = new Map(files.map(file => {
       const path = keyPath(file.mediaPath);
@@ -184,9 +223,13 @@ export function createBridgeController({
         if (previous?.workflowId === workflow.workflowId) continue;
         if (previous) {
           if (!idPattern.test(previous.workflowId ?? '')) throw mediaConflict();
-          const holder = await store.read(previous.workflowId);
-          const file = holder?.files?.find(file => typeof file.mediaPath === 'string' && keyPath(file.mediaPath) === path);
-          if (holder?.workflowId !== previous.workflowId || !file || holdsMedia(holder, file)) throw mediaConflict();
+          let holder = await store.read(previous.workflowId);
+          let file = holderFile(holder, path);
+          if (holder?.workflowId !== previous.workflowId || !file || holdsMedia(holder, file)) {
+            holder = await reconcileHolder(previous.workflowId, path) ?? holder;
+            file = holderFile(holder, path);
+            if (holder?.workflowId !== previous.workflowId || !file || holdsMedia(holder, file)) throw mediaConflict();
+          }
         }
         required.set(path, record);
       }
@@ -197,10 +240,11 @@ export function createBridgeController({
         for (const path of required.keys()) {
           for (const id of legacy.get(path) ?? []) {
             if (id === workflow.workflowId) continue;
-            const previous = await store.read(id);
-            if (previous?.files?.some(file =>
-              typeof file.mediaPath === 'string' && keyPath(file.mediaPath) === path && holdsMedia(previous, file)))
-              throw mediaConflict();
+            let previous = await store.read(id);
+            const held = () => previous?.files?.some(file =>
+              typeof file.mediaPath === 'string' && keyPath(file.mediaPath) === path && holdsMedia(previous, file));
+            if (held()) previous = await reconcileHolder(id, path) ?? previous;
+            if (held()) throw mediaConflict();
           }
         }
       }
@@ -226,7 +270,7 @@ export function createBridgeController({
     return summary({ ...workflow, files });
   }
 
-  async function beginOrRestore(workflow, write, context) {
+  async function beginOrRestore(workflow, read, write, context) {
     const route = routes[workflow.compute];
     if (!route) {
       workflow.status = 'blocked';
@@ -251,6 +295,17 @@ export function createBridgeController({
           routeContext = { ...context, async verifyRequestedModel() { throw mediaConflict(); } };
         }
         const result = await route.recognize({ ...workflow, files: candidates }, async state => {
+          if (state?.startFailure) {
+            // A detached start failure never rewrites a newer or settled admission.
+            const current = await read();
+            if (current?.workflowId === workflow.workflowId && current.routeState?.phase === 'admission_pending' &&
+              current.routeState.batchId === state.batchId && !current.routeState.startFailure) {
+              current.routeState = { ...current.routeState, startFailure: state.startFailure };
+              workflow.routeState = current.routeState;
+              await write(current);
+            }
+            return;
+          }
           workflow.routeState = state;
           await write(workflow);
         }, routeContext);
@@ -429,7 +484,7 @@ export function createBridgeController({
         const workflow = { workflowId, sessionId, compute, targetLanguage, purpose, detectAsrOmissions, files,
           status: 'recognizing', recognized: false, routeState: null, mediaClaimVersion: 1, tokenKey: randomBytes(32).toString('hex') };
         await write(workflow);
-        await beginOrRestore(workflow, write, context);
+        await beginOrRestore(workflow, read, write, context);
         return verifiedStatus(workflow);
       });
     },
@@ -437,7 +492,7 @@ export function createBridgeController({
     async status({ workflowId }, context) {
       return inWorkflow(workflowId, async ({ read, write }) => {
         const workflow = owned(await read(), workflowId, context);
-        if (!workflow.recognized) await beginOrRestore(workflow, write, context);
+        if (!workflow.recognized) await beginOrRestore(workflow, read, write, context);
         for (const file of workflow.files) {
           if (file.status === 'publishing') await publishFile(workflow, file, write, context);
         }

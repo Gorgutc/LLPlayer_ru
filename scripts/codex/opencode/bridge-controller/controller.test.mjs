@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, normalize } from 'node:path';
 import test from 'node:test';
 import { createBridgeController } from './controller.mjs';
 import { createCpuRoute } from './cpu-route.mjs';
@@ -933,6 +934,55 @@ test('only an explicitly started replacement can claim a source after its origin
   assert.equal((await f.create().status({ workflowId: fenced.workflowId }, another)).error.code, 'media_workflow_active');
   assert.deepEqual(calls, [[owner.sessionID, 'start'], [owner.sessionID, 'status'], [replacement.sessionID, 'start']]);
   assert.deepEqual(await f.store.read(original.workflowId), before);
+});
+
+test('a terminal GPU batch releases a held media claim for a separate workflow', async t => {
+  const [mediaPath] = request('gpu').mediaPaths;
+  const holderId = 'c0d89309-7cac-4e8d-aec8-24e7e5ea465b';
+  const claimKey = 'media-' + createHash('sha256')
+    .update(process.platform === 'win32' ? normalize(mediaPath).toLowerCase() : normalize(mediaPath))
+    .digest('hex').slice(0, 58);
+  const reconciliations = [];
+  let terminal = false;
+  const f = await fixture(t, { routes: { gpu: {
+    async recognize(workflow, save) {
+      f.calls.push('recognize');
+      await save({ phase: 'admission_pending', batchId: workflow.workflowId });
+      return { pending: true };
+    },
+    async reconcile(workflow) {
+      reconciliations.push([workflow.workflowId, workflow.routeState.sessionId]);
+      return terminal ? { settlement: { files: [] } } : null;
+    },
+  } } });
+  await f.store.withLock(holderId, ({ write }) => write({
+    workflowId: holderId, sessionId: 'ses_gpu_holder', compute: 'gpu', targetLanguage: 'ru',
+    recognized: false, status: 'recognizing', tokenKey: 'b'.repeat(64), mediaClaimVersion: 1,
+    files: [{ mediaPath, sourceRevision: 'e'.repeat(64), streamIndex: 1, sourceLanguage: 'en', status: 'recognizing' }],
+    routeState: { schema: 1, kind: 'gpu', phase: 'admission_pending', batchId: holderId,
+      sessionId: 'ses_gpu_holder', provider: 'strata', model: 'qwen3.8-flash-next-unsloth-ud-q4_k_xl',
+      binding: { instanceId: '22d381db-167b-413f-b1d7-4db9836dce20' }, plan: {}, planDigest: 'a'.repeat(64) },
+  }));
+  await f.store.withLock(claimKey, ({ write }) => write({ workflowId: holderId }));
+
+  const blocked = await f.create().start(request('gpu'), { sessionID: 'ses_blocked_owner' });
+  assert.equal(blocked.error?.code, 'media_workflow_active');
+  assert.deepEqual(reconciliations, [[holderId, 'ses_gpu_holder']]);
+  assert.equal((await f.store.withLock(claimKey, ({ read }) => read())).workflowId, holderId);
+
+  terminal = true;
+  const started = await f.create().start(request('gpu'), { sessionID: 'ses_replacement_owner' });
+  assert.equal(started.status, 'recognizing');
+  assert.deepEqual(reconciliations, [[holderId, 'ses_gpu_holder'], [holderId, 'ses_gpu_holder']]);
+  const holder = await f.store.read(holderId);
+  assert.equal(holder.recognized, true);
+  assert.equal(holder.routeState.phase, 'settled');
+  assert.deepEqual(holder.routeState.terminalFiles, []);
+  assert.equal(holder.files[0].status, 'needsReview');
+  assert.equal(holder.files[0].error.code, 'gpu_recognition_not_completed');
+  assert.equal(holder.files[0].error.retryable, true);
+  assert.equal((await f.store.withLock(claimKey, ({ read }) => read())).workflowId, started.workflowId);
+  assert.deepEqual(f.calls, ['recognize']);
 });
 
 test('conflicting legacy owners can read their exact admitted CPU jobs without dispatching an unacknowledged job', async t => {

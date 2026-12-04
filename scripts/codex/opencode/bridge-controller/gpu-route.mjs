@@ -168,7 +168,30 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
     });
   }
 
+  // Read-only reconciliation of a saved admission whose owner can no longer run.
+  // The broker identity always comes from that admission, never from the caller.
+  async function reconcile(workflow) {
+    const state = workflow?.routeState;
+    if (!state || state.schema !== 1 || state.kind !== 'gpu' || state.batchId !== workflow?.workflowId ||
+      state.phase !== 'admission_pending' || !Array.isArray(workflow.files)) return null;
+    const candidates = workflow.files.filter(file => file?.status === 'recognizing');
+    if (candidates.length === 0) return null;
+    const route = { sessionId: state.sessionId, provider: state.provider, model: state.model };
+    if (typeof route.sessionId !== 'string' || !session.test(route.sessionId) ||
+      !Object.hasOwn(gpuRouteModels, route.provider) || gpuRouteModels[route.provider] !== route.model) return null;
+    const files = approvedFiles({ ...workflow, files: candidates });
+    ownedState(state, workflow, route, files);
+    const binding = { batchId: state.batchId, sessionId: state.sessionId, provider: state.provider,
+      model: state.model, expectedPlanDigest: state.planDigest };
+    const settlement = await broker.status(binding);
+    if (settlement === null) return null;
+    const journal = settlement.submitOutcome === 'not_sent' ? undefined : await readBrokerJournal(binding);
+    verifyTerminal(settlement, journal, state);
+    return { settlement };
+  }
+
   return {
+    reconcile,
     async recognize(workflow, save, context) {
       context?.signal?.throwIfAborted();
       const firstAttempt = workflow.routeState == null;
@@ -179,6 +202,7 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       if (detectAsrOmissions !== undefined && typeof detectAsrOmissions !== 'boolean')
         throw error('invalid_arguments', 'detectAsrOmissions must be a boolean.');
       let state = workflow.routeState;
+      let settled = false;
       if (firstAttempt) {
         let prepared;
         try {
@@ -207,7 +231,18 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
         // The GPU batch is long-running. Start it detached and return pending;
         // the same workflow status polls the broker receipt. This keeps the MCP
         // start call from cancelling the lease when its own request finishes.
-        broker.run({ ...brokerBinding, signal: undefined }).catch(() => {});
+        // A detached failure is written back to the same admission: it never
+        // cancels the batch, because the broker may already own a healthy lease.
+        broker.run({ ...brokerBinding, signal: undefined }).catch(async cause => {
+          if (settled) return;
+          const startFailure = {
+            code: typeof cause?.code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(cause.code)
+              ? cause.code : 'gpu_start_failed',
+            message: typeof cause?.message === 'string' ? cause.message.slice(0, 320) : 'The detached GPU start failed',
+          };
+          try { await save({ ...state, startFailure }); }
+          catch { /* the saved admission stays authoritative; status re-reads it */ }
+        });
         return {
           pending: true,
           error: {
@@ -220,30 +255,25 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       let settlement;
       let journal;
       try {
-        settlement = firstAttempt ? await broker.run(brokerBinding) : await broker.status(brokerBinding);
-        // The installed batch client can return a terminal receipt without the dispatch outcome.
-        if (firstAttempt && settlement?.cleanup?.notRequired === true && settlement.submitOutcome === undefined) {
-          const terminal = await broker.status(brokerBinding);
-          if (!terminal || terminal.leaseId !== settlement.leaseId)
-            throw unsettled('The original GPU lease outcome could not be confirmed.');
-          settlement = terminal;
-        }
+        settlement = await broker.status(brokerBinding);
         if (settlement && settlement.submitOutcome !== 'not_sent') journal = await readBrokerJournal(brokerBinding);
       } catch (cause) {
-        if (!firstAttempt && cause?.code === 'gpu_admission_unconfirmed') throw cause;
+        if (cause?.code === 'gpu_admission_unconfirmed') throw cause;
         throw unsettled('The original GPU batch could not be read back. Keep its saved admission and inspect it before retry.');
       }
-      if (!firstAttempt && settlement === null) return {
+      if (settlement === null) return {
         pending: true,
         error: {
           code: 'gpu_settlement_pending',
-          message: 'The original GPU batch has no terminal receipt yet. Check the same workflow status again.',
+          message: 'The original GPU batch has no terminal receipt yet. Check the same workflow status again.' +
+            (state.startFailure?.message ? ' The detached start reported: ' + state.startFailure.message : ''),
           retryable: true,
         },
       };
       verifyTerminal(settlement, journal, state);
       if (settlement.submitOutcome === 'not_sent') {
-        await save({ ...state, phase: 'settled', submitOutcome: settlement.submitOutcome,
+        settled = true;
+        await save({ ...state, phase: 'settled', startFailure: undefined, submitOutcome: settlement.submitOutcome,
           terminalLeaseId: settlement.leaseId, terminalFiles: [] });
         return {
           files: files.map(({ mediaPath }) => ({
@@ -296,7 +326,8 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       }
       // The worker runs approved sources in order. After verified interruption only the attested prefix is usable.
       for (const file of files.slice(settlement.files.length)) outcomes.push(unfinishedFile(file.mediaPath));
-      await save({ ...state, phase: 'settled', terminalFiles: settlement.files });
+      settled = true;
+      await save({ ...state, phase: 'settled', startFailure: undefined, terminalFiles: settlement.files });
       return { files: outcomes, cleanup: settlement.cleanup, restore: settlement.restore };
     },
 

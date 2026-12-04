@@ -14,7 +14,7 @@ const require = (condition, message) => { if (!condition) throw Error(message); 
 
 export function createWhisperBatchClient({
   fetchImpl = fetch, keyPath = 'S:/AI-Stack/state/llm-broker-admin.key', pollingMs = 950,
-  renewMs = 7000, deadlineMs = 3600000, onState = () => {},
+  renewMs = 7000, deadlineMs = 3600000, statusAttempts = 6, statusRetryMs = 1000, onState = () => {},
 } = {}) {
   async function run({ batchId, sessionId, provider, model, expectedPlanDigest, signal }) {
     const route = Object.hasOwn(whisperRoutes, provider) ? whisperRoutes[provider] : undefined;
@@ -30,9 +30,19 @@ export function createWhisperBatchClient({
         headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' },
         body: data === undefined ? undefined : JSON.stringify(data), signal: AbortSignal.timeout(timeoutMs),
       });
-      require(response.ok, 'Local broker HTTP ' + response.status);
+      if (!response.ok) {
+        const failure = Error('Local broker HTTP ' + response.status);
+        failure.status = response.status;
+        const detail = await response.json().catch(() => null);
+        if (typeof detail?.code === 'string') failure.brokerCode = detail.code;
+        throw failure;
+      }
       const parsed = await response.json();
-      require(parsed && parsed.ok !== false, 'Local broker rejected the batch operation');
+      if (!parsed || parsed.ok === false) {
+        const failure = Error('Local broker rejected the batch operation');
+        if (typeof parsed?.code === 'string') failure.brokerCode = parsed.code;
+        throw failure;
+      }
       return parsed;
     };
     function check(state) {
@@ -74,6 +84,7 @@ export function createWhisperBatchClient({
     let keepAlive;
     let cancellation;
     let cancellationRequested = false;
+    let dispatched = false;
     let timer;
     const cancelOwned = () => {
       cancellationRequested = true;
@@ -90,6 +101,25 @@ export function createWhisperBatchClient({
       timer.unref();
     }
     const until = Date.now() + deadlineMs;
+    const terminalStatuses = new Set([403, 404, 423]);
+    // Only a settled, missing or forbidden receipt may cancel a batch. Transport
+    // failures, timeouts, 5xx and non-JSON replies keep the lease heartbeat running.
+    const terminal = error => terminalStatuses.has(error?.status) ||
+      error?.brokerCode === 'WHISPER_BATCH_NOT_FOUND' || error?.code === 'whisper_status_deadline';
+    const deadlineError = () => Object.assign(
+      Error('Broker has not settled this exact batch within its deadline'), { code: 'whisper_status_deadline' });
+    async function settledStatus() {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await status();
+        } catch (error) {
+          if (terminal(error) || cancellationRequested) throw error;
+          const left = until - Date.now();
+          if (attempt >= statusAttempts || left <= 0) throw error;
+          await sleep(Math.min(statusRetryMs * 2 ** (attempt - 1), 8000, left));
+        }
+      }
+    }
     enableHeartbeat();
     try {
       checkPlan(acquired);
@@ -101,17 +131,21 @@ export function createWhisperBatchClient({
         const ready = await status();
         observe(ready);
         require(ready.phase === 'READY' && ready.leaseId === fence.leaseId, 'Broker has not verified Whisper admission');
-        observe(checkPlan(check(await call(base + 'submit', { mode, fence }, 30000))));
+        const submitted = await call(base + 'submit', { mode, fence }, 30000);
+        // The batch is dispatched as soon as this call returns; a malformed
+        // receipt must not turn into a cancellation of running files.
+        dispatched = true;
+        observe(checkPlan(check(submitted)));
       }
       while (Date.now() < until) {
-        const state = await status();
+        const state = await settledStatus();
         observe(state);
         if (state.phase === 'COMPLETE') return finish(state);
         await sleep(pollingMs);
       }
-      throw Error('Broker has not settled this exact batch within its deadline');
+      throw deadlineError();
     } catch (error) {
-      cancelOwned();
+      if (!dispatched || terminal(error) || cancellationRequested) cancelOwned();
       await cancellation;
       throw error;
     } finally {
