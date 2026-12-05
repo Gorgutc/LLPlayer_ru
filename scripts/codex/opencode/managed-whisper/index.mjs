@@ -187,7 +187,8 @@ export function setupManagedWhisper(ctx, {
       await writeOnce(join(work, 'batch-claim.json'), JSON.stringify(claim));
 
       try {
-        const result = await createLifecycle().run({ ...claim, ...route, expectedPlanDigest, signal: context.signal });
+        const result = await createLifecycle().run({ ...claim, ...route, preemptible: false,
+          expectedPlanDigest, signal: context.signal });
         require(verifiedResult(result, batchId, claim.sessionId, route.model),
           'Broker has not verified cleanup and exact model restoration');
         require(result.status !== 'failed' || isolatedFailure(result, plan),

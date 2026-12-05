@@ -16,11 +16,14 @@ export function createWhisperBatchClient({
   fetchImpl = fetch, keyPath = 'S:/AI-Stack/state/llm-broker-admin.key', pollingMs = 950,
   renewMs = 7000, deadlineMs = 3600000, statusAttempts = 6, statusRetryMs = 1000, onState = () => {},
 } = {}) {
-  async function run({ batchId, sessionId, provider, model, expectedPlanDigest, signal }) {
+  async function run({ batchId, sessionId, provider, model, expectedPlanDigest, preemptible = false, signal }) {
     const route = Object.hasOwn(whisperRoutes, provider) ? whisperRoutes[provider] : undefined;
     require(uuid.test(batchId) && /^ses_[A-Za-z0-9]{1,128}$/.test(sessionId) && route?.model === model,
       'Owned batch and an exact current local OpenCode route are required');
     require(typeof expectedPlanDigest === 'string' && digest.test(expectedPlanDigest), 'An approved Whisper plan digest is required');
+    // Walk-away batches are not preemptible. Only a deliberate interactive start may pass true, and the
+    // broker preempts such a lease only for an explicit foreground chat from another session.
+    require(typeof preemptible === 'boolean', 'preemptible must be a boolean');
     signal?.throwIfAborted();
     const key = (await readFile(keyPath, 'utf8')).trim();
     require(key.length > 16 && !/[\r\n]/.test(key), 'Local broker credential unavailable');
@@ -71,10 +74,12 @@ export function createWhisperBatchClient({
     const status = async () => checkPlan(check((await call(base + 'whisper-status?' + identity)).externalGpu));
     const acquired = check(await call(base + 'acquire', {
       mode, jobId: batchId, ownerSessionId: sessionId, expectedModelKey: model,
-      canonicalRole: route.role, captureAtAcquire: true,
+      canonicalRole: route.role, captureAtAcquire: true, preemptible,
       ...(route.nativeProvider ? { nativeProvider: route.nativeProvider } : {}),
     }, 120000));
     observe(acquired);
+    require(acquired.preemptible === undefined || acquired.preemptible === preemptible,
+      'The broker persisted a different preemption policy for this batch');
     if (acquired.phase === 'COMPLETE') return finish(checkPlan(acquired));
     const fence = { jobId: batchId, leaseId: acquired.leaseId, epoch: acquired.epoch,
       revision: acquired.revision, token: acquired.token };

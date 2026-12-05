@@ -31,12 +31,15 @@ const reply = (body, status = 200) => new Response(JSON.stringify(body), {
 
 function broker(statuses) {
   const calls = [];
+  const bodies = [];
   const fetchImpl = async (url, init) => {
     const path = new URL(url).pathname;
     const method = init?.method ?? 'GET';
     calls.push(method + ' ' + path);
-    if (path.endsWith('/acquire'))
+    if (path.endsWith('/acquire')) {
+      bodies.push(JSON.parse(init.body));
       return reply(state('RESERVED', { epoch: 3, revision: 4, token: 'token-1', heartbeatSequence: 0 }));
+    }
     if (path === '/admin/enforce') return reply({ ok: true });
     if (path.endsWith('/submit')) return reply(state('RUNNING'));
     if (path.endsWith('/heartbeat')) return reply({ ok: true });
@@ -54,6 +57,7 @@ function broker(statuses) {
   return {
     fetchImpl,
     calls,
+    bodies,
     cancels: () => calls.filter(call => call.endsWith('/cancel')).length,
   };
 }
@@ -68,9 +72,29 @@ async function fixture(t, statuses, options = {}) {
     fetchImpl: fake.fetchImpl, keyPath, pollingMs: 1, renewMs: 60_000, statusRetryMs: 1,
     deadlineMs: 20_000, ...options,
   });
-  const run = () => client.run({ batchId, sessionId, provider, model, expectedPlanDigest: planDigest });
+  const run = overrides => client.run({ batchId, sessionId, provider, model, expectedPlanDigest: planDigest, ...overrides });
   return { fake, run };
 }
+
+test('a batch start sends preemptible:false unless an interactive owner opts in', async t => {
+  const { fake, run } = await fixture(t, [{ state: ready() }, { state: complete() }]);
+  const result = await run();
+  assert.equal(result.status, 'success');
+  assert.equal(fake.bodies.length, 1, 'exactly one acquire request is sent');
+  assert.equal(fake.bodies[0].preemptible, false, 'a walk-away batch is explicitly non-preemptible');
+});
+
+test('an interactive start can opt in with preemptible:true and it reaches the broker', async t => {
+  const { fake, run } = await fixture(t, [{ state: ready() }, { state: complete() }]);
+  await run({ preemptible: true });
+  assert.equal(fake.bodies[0].preemptible, true);
+});
+
+test('a non-boolean preemptible value is refused before any broker call', async t => {
+  const { fake, run } = await fixture(t, [{ state: ready() }, { state: complete() }]);
+  await assert.rejects(run({ preemptible: 'yes' }), /preemptible must be a boolean/);
+  assert.equal(fake.calls.length, 0);
+});
 
 test('a transient status failure keeps the lease alive instead of cancelling a healthy batch', async t => {
   const { fake, run } = await fixture(t, [
