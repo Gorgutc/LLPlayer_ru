@@ -202,7 +202,6 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       if (detectAsrOmissions !== undefined && typeof detectAsrOmissions !== 'boolean')
         throw error('invalid_arguments', 'detectAsrOmissions must be a boolean.');
       let state = workflow.routeState;
-      let settled = false;
       if (firstAttempt) {
         let prepared;
         try {
@@ -227,38 +226,40 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
         batchId: state.batchId, sessionId: state.sessionId, provider: state.provider, model: state.model,
         expectedPlanDigest: state.planDigest, signal: context?.signal,
       };
-      if (firstAttempt) {
-        // The GPU batch is long-running. Start it detached and return pending;
-        // the same workflow status polls the broker receipt. This keeps the MCP
-        // start call from cancelling the lease when its own request finishes.
-        // A detached failure is written back to the same admission: it never
-        // cancels the batch, because the broker may already own a healthy lease.
-        broker.run({ ...brokerBinding, signal: undefined }).catch(async cause => {
-          if (settled) return;
-          const startFailure = {
-            code: typeof cause?.code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(cause.code)
-              ? cause.code : 'gpu_start_failed',
-            message: typeof cause?.message === 'string' ? cause.message.slice(0, 320) : 'The detached GPU start failed',
-          };
-          try { await save({ ...state, startFailure }); }
-          catch { /* the saved admission stays authoritative; status re-reads it */ }
-        });
-        return {
-          pending: true,
-          error: {
-            code: 'gpu_recognition_pending',
-            message: 'The GPU batch is running. Check the same workflow status again for its terminal receipt.',
-            retryable: false,
-          },
-        };
-      }
+      // The first call starts the batch and waits for its terminal receipt, exactly
+      // like the continuous runs that always worked. The start never carries the
+      // MCP tool signal: the lease outlives the request, so a request end must not
+      // cancel it. Later calls, including after an OpenCode restart, reconcile the
+      // same saved admission by status and never start a second batch.
+      const startBinding = { ...brokerBinding, signal: undefined };
       let settlement;
       let journal;
       try {
-        settlement = await broker.status(brokerBinding);
-        if (settlement && settlement.submitOutcome !== 'not_sent') journal = await readBrokerJournal(brokerBinding);
+        settlement = firstAttempt ? await broker.run(startBinding) : await broker.status(brokerBinding);
+        // The installed batch client can return a terminal receipt without the dispatch outcome.
+        if (firstAttempt && settlement?.cleanup?.notRequired === true && settlement.submitOutcome === undefined) {
+          const terminal = await broker.status(brokerBinding);
+          if (!terminal || terminal.leaseId !== settlement.leaseId)
+            throw unsettled('The original GPU lease outcome could not be confirmed.');
+          settlement = terminal;
+        }
+        if (settlement && settlement.submitOutcome !== 'not_sent')
+          journal = await readBrokerJournal(firstAttempt ? startBinding : brokerBinding);
       } catch (cause) {
-        if (cause?.code === 'gpu_admission_unconfirmed') throw cause;
+        if (!firstAttempt && cause?.code === 'gpu_admission_unconfirmed') throw cause;
+        if (firstAttempt) {
+          // Keep the saved admission: the broker may already own a healthy lease.
+          // The same workflow status reconciles it, so the failure is recorded,
+          // never used to cancel the batch or to start another one.
+          const startFailure = {
+            code: typeof cause?.code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(cause.code)
+              ? cause.code : 'gpu_start_failed',
+            message: typeof cause?.message === 'string' ? cause.message.slice(0, 320) : 'The GPU start failed',
+          };
+          try { await save({ ...state, startFailure }); }
+          catch { /* the saved admission stays authoritative; status re-reads it */ }
+          throw unsettled('The GPU start did not confirm a terminal receipt. Keep the saved admission and inspect the same workflow status before retry.');
+        }
         throw unsettled('The original GPU batch could not be read back. Keep its saved admission and inspect it before retry.');
       }
       if (settlement === null) return {
@@ -266,13 +267,12 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
         error: {
           code: 'gpu_settlement_pending',
           message: 'The original GPU batch has no terminal receipt yet. Check the same workflow status again.' +
-            (state.startFailure?.message ? ' The detached start reported: ' + state.startFailure.message : ''),
+            (state.startFailure?.message ? ' The previous start reported: ' + state.startFailure.message : ''),
           retryable: true,
         },
       };
       verifyTerminal(settlement, journal, state);
       if (settlement.submitOutcome === 'not_sent') {
-        settled = true;
         await save({ ...state, phase: 'settled', startFailure: undefined, submitOutcome: settlement.submitOutcome,
           terminalLeaseId: settlement.leaseId, terminalFiles: [] });
         return {
@@ -326,7 +326,6 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       }
       // The worker runs approved sources in order. After verified interruption only the attested prefix is usable.
       for (const file of files.slice(settlement.files.length)) outcomes.push(unfinishedFile(file.mediaPath));
-      settled = true;
       await save({ ...state, phase: 'settled', startFailure: undefined, terminalFiles: settlement.files });
       return { files: outcomes, cleanup: settlement.cleanup, restore: settlement.restore };
     },
