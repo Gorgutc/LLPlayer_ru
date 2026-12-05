@@ -18,9 +18,24 @@ const sha = value => createHash('sha256').update(value).digest('hex');
 const absoluteLocal = path => typeof path === 'string' && isAbsolute(path) && !/^[/\\]{2}/.test(path) && !/[\0\r\n]/.test(path);
 const pathKey = path => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
 const samePath = (left, right) => absoluteLocal(left) && absoluteLocal(right) && pathKey(left) === pathKey(right);
+// The dedicated worker is idle when every stored job reached a terminal state. A parked
+// resource wait or cleanup is not idle: the host cannot admit a new batch until it clears.
+const terminalJobs = new Set(['awaitingTranslation', 'completed', 'failed', 'cancelled', 'interrupted']);
+const stalledJobs = new Set(['waitingForResource', 'awaitingCleanup']);
+const activeJobs = new Set(['accepted', 'running', 'cancelling']);
+const discoveryToleranceMs = 1000;
 
 function need(condition, message) {
   if (!condition) throw new Error(message);
+}
+
+const unready = (message, restartable = true) =>
+  Object.assign(Error(message), { code: 'gpu_control_host_unready', retryable: true, restartable });
+const identityConflict = message => Object.assign(Error(message), { code: 'gpu_identity_conflict' });
+
+function terminateProcess(pid) {
+  try { process.kill(pid); return true; }
+  catch (error) { return error.code === 'ESRCH'; }
 }
 
 async function metadata(path) {
@@ -78,6 +93,11 @@ async function publishPlan(path, bytes) {
     if (error.code !== 'EEXIST') throw error;
     need((await readBytes(path, 32768)).equals(bytes), 'The immutable Whisper plan differs from this request');
   }
+}
+
+async function checkPlan(path, bytes) {
+  const old = await readBytes(path, 32768, true);
+  if (old) need(old.equals(bytes), 'The immutable Whisper plan differs from this request');
 }
 
 async function loadSettings(settingsFile) {
@@ -281,8 +301,9 @@ export function createGpuProvision({
   settingsFile,
   desktopPointer = join(homedir(), 'Applications', 'LLPlayer-Avalonia-TestBuild', 'current.json'),
   workerReceipt, registryDir, withLock, fetchImpl = fetch, launch = detachedLaunch, readProcess = observeProcess,
-  readProcessImage = observeProcessImage, readBoot = observeBoot,
+  readProcessImage = observeProcessImage, readBoot = observeBoot, stopProcess = terminateProcess,
   startupAttempts = 100, startupTickMs = 250, startupDeadlineMs = 35000, wait = delay,
+  readinessAttempts = 2, readinessTickMs = 250, stopAttempts = 40, stopTickMs = 250,
 } = {}) {
   need(absoluteLocal(settingsFile) && absoluteLocal(desktopPointer) && absoluteLocal(registryDir) &&
     typeof withLock === 'function', 'Dedicated GPU provisioning requires trusted local paths and an exclusive lock');
@@ -304,11 +325,92 @@ export function createGpuProvision({
       await readProcess(discovery.processId) === 'active', 'The dedicated ControlHost identity changed');
     const request = hostRequest(fetchImpl, discovery);
     const identity = await request('/v1/identity', undefined, signal);
-    need(identity.apiVersion === 1 && identity.instanceId === discovery.instanceId &&
-      identity.processId === discovery.processId && samePath(identity.stateDirectory, settings.stateDirectory),
-    'The dedicated ControlHost identity changed');
+    if (!(identity.apiVersion === 1 && identity.instanceId === discovery.instanceId &&
+      identity.processId === discovery.processId && samePath(identity.stateDirectory, settings.stateDirectory)))
+      throw identityConflict('The dedicated ControlHost identity changed');
     return { binding: { instanceId: identity.instanceId, processId: identity.processId,
       configDirectory: settings.configDirectory, stateDirectory: settings.stateDirectory }, request };
+  }
+
+  function assertJobState(state, instanceId) {
+    if (!(state?.instanceId === instanceId && state?.profileId === 'default' &&
+      Array.isArray(state.sessions) && Array.isArray(state.jobs)))
+      throw unready('The dedicated ControlHost job store answered for another host', false);
+    if (state.sessions.length !== 0)
+      throw unready('The dedicated ControlHost is owned by an active GUI session', false);
+    const statuses = state.jobs.map(job => job?.status);
+    if (statuses.some(status => activeJobs.has(status)))
+      throw unready('Another dedicated Whisper batch still owns the ControlHost', false);
+    if (statuses.some(status => stalledJobs.has(status)))
+      throw unready('The dedicated ControlHost is parked on unfinished engine cleanup');
+    if (statuses.some(status => !terminalJobs.has(status)))
+      throw unready('The dedicated ControlHost reports an unknown job state', false);
+  }
+
+  // A ready phase only proves the HTTP identity survived. The engine log and the durable job
+  // store are the two files the host writes before it can admit work; a live process that never
+  // produced them, or that still parks a job, is alive but not ready for a new Whisper batch.
+  async function assertWorkerFiles(settings, signal, engineDeadline = 0) {
+    const discovery = await metadata(settings.discoveryFile);
+    need(discovery?.isFile() && !discovery.isSymbolicLink(),
+      'The dedicated ControlHost discovery is not a regular file');
+    for (;;) {
+      const engine = await metadata(join(settings.stateDirectory, 'control-engine.log'));
+      if (engine?.isFile() && !engine.isSymbolicLink() &&
+        engine.mtimeMs >= discovery.mtimeMs - discoveryToleranceMs) break;
+      // A just-launched host starts its engine asynchronously after publishing its descriptor.
+      // A reused idle host must already have an engine from this instance; otherwise it is stale.
+      if (Date.now() >= engineDeadline)
+        throw unready('The dedicated ControlHost engine did not start with this instance');
+      await wait(readinessTickMs, undefined, { signal });
+    }
+    const storePath = join(settings.stateDirectory, 'Automation', 'jobs.sqlite');
+    const store = await metadata(storePath);
+    if (!(store?.isFile() && !store.isSymbolicLink() && store.size > 0))
+      throw unready('The dedicated ControlHost job store is missing');
+    const handle = await open(storePath, 'r');
+    await handle.close();
+  }
+
+  async function probeReady(settings, instanceId, request, signal, engineDeadline) {
+    signal?.throwIfAborted();
+    await assertWorkerFiles(settings, signal, engineDeadline);
+    let state;
+    try { state = await request('/v1/state?profileId=default', undefined, signal); }
+    catch (error) {
+      signal?.throwIfAborted();
+      // An unreadable job store may hide a live batch. Report it; never kill what cannot be inspected.
+      throw Object.assign(unready('The dedicated ControlHost did not answer its readiness probe', false),
+        { cause: error });
+    }
+    assertJobState(state, instanceId);
+    return state;
+  }
+
+  async function awaitReady(settings, instanceId, request, signal, engineDeadline = 0) {
+    let last;
+    for (let attempt = 0; attempt < readinessAttempts; attempt++) {
+      try { return await probeReady(settings, instanceId, request, signal, engineDeadline); }
+      catch (error) { signal?.throwIfAborted(); last = error; }
+      if (attempt + 1 < readinessAttempts) await wait(readinessTickMs, undefined, { signal });
+    }
+    throw last;
+  }
+
+  // Stop only the exact process this controller launched. The image check runs immediately before
+  // the kill; a reused or foreign PID is never terminated. The bound leaves a stuck host reportable.
+  async function stopStaleWorker(settings, worker, signal) {
+    const image = await readProcessImage(worker.processId, signal);
+    need(absoluteLocal(image) && basename(image).toLowerCase() === workerExecutable.toLowerCase(),
+      'The recorded dedicated PID is no longer the ControlHost');
+    if (await stopProcess(worker.processId, signal) === false)
+      throw unready('The dedicated ControlHost refused to stop');
+    const deadline = Date.now() + stopAttempts * stopTickMs;
+    while (Date.now() < deadline) {
+      if (await readProcess(worker.processId) === 'ended') return;
+      await wait(stopTickMs, undefined, { signal });
+    }
+    throw unready('The dedicated ControlHost did not stop within its watchdog deadline');
   }
 
   function checkRegistry(worker, settings) {
@@ -361,18 +463,38 @@ export function createGpuProvision({
         need(processState === 'active' && worker.profileDigest === profileDigest,
           'The dedicated GPU worker or its CUDA profile changed');
         if (worker.phase === 'ready') {
-          try { return (await authenticate(settings, worker, signal)).binding; }
+          let authenticated;
+          try { authenticated = await authenticate(settings, worker, signal); }
           catch (error) {
             signal?.throwIfAborted();
             if (!workerReceipt) throw error;
             const image = await readProcessImage(worker.processId, signal);
-            if (!absoluteLocal(image) || basename(image).toLowerCase() === workerExecutable.toLowerCase()) throw error;
+            if (!absoluteLocal(image) || basename(image).toLowerCase() === workerExecutable.toLowerCase())
+              throw error;
             // Windows may give the old PID to an unrelated program after a crash or reboot.
             ended = true;
           }
+          if (authenticated) {
+            let stale;
+            try { await awaitReady(settings, worker.instanceId, authenticated.request, signal); }
+            catch (error) {
+              signal?.throwIfAborted();
+              // A host that reports another owner or a live foreign batch is never stopped.
+              if (error?.restartable === false) throw error;
+              // Only a host this controller still owns may be stopped; foreign discovery stays untouched.
+              need(matchesDiscovery(await readJson(settings.discoveryFile, 16384), settings, worker),
+                'The dedicated ControlHost discovery is not owned by this controller');
+              stale = error;
+            }
+            if (!stale) return authenticated.binding;
+            // Bounded watchdog: one verified stop, then one fresh launch. A second failure fails closed.
+            await stopStaleWorker(settings, worker, signal);
+            worker = null;
+            signal?.throwIfAborted();
+          }
         }
       }
-      if (ended) {
+      if (worker && ended) {
         if (await metadata(settings.discoveryFile)) {
           // The pinned ControlHost claims its native lock before replacing its own descriptor.
           need(workerReceipt && worker.phase === 'ready' &&
@@ -388,21 +510,27 @@ export function createGpuProvision({
     const deadline = AbortSignal.timeout(startupDeadlineMs);
     const startupSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     let lastError;
+    let ready;
     for (let attempt = 0; attempt < startupAttempts && !startupSignal.aborted; attempt++) {
-      let binding;
-      try { ({ binding } = await authenticate(settings, worker, startupSignal)); }
+      try { ready = await authenticate(settings, worker, startupSignal); }
       catch (error) { lastError = error; }
-      if (binding) {
-        await save({ ...worker, phase: 'ready', instanceId: binding.instanceId });
-        return binding;
-      }
+      if (ready) break;
       if (attempt + 1 < startupAttempts && !startupSignal.aborted) {
         try { await wait(startupTickMs, undefined, { signal: startupSignal }); }
         catch (error) { if (!startupSignal.aborted) throw error; }
       }
     }
     signal?.throwIfAborted();
-    throw new Error('The dedicated ControlHost identity did not become available', { cause: lastError });
+    if (!ready) throw new Error('The dedicated ControlHost identity did not become available', { cause: lastError });
+    try { await awaitReady(settings, ready.binding.instanceId, ready.request, startupSignal, Date.now() + startupDeadlineMs); }
+    catch (error) {
+      // A caller abort still propagates; the startup deadline becomes a retryable readiness failure.
+      signal?.throwIfAborted();
+      throw unready('The dedicated ControlHost is alive but its job store or engine is not ready: ' +
+        (error?.message ?? String(error)), error?.restartable !== false);
+    }
+    await save({ ...worker, phase: 'ready', instanceId: ready.binding.instanceId });
+    return ready.binding;
   }
 
   async function prepare({ batchId, targetLanguage, files, detectAsrOmissions, signal }) {
@@ -419,8 +547,12 @@ export function createGpuProvision({
       signal?.throwIfAborted();
       const settings = await loadSettings(settingsFile);
       const profileDigest = await validateCudaProfile(settings.configDirectory);
-      await publishPlan(join(settings.planDirectory, batchId + '.json'), bytes);
+      const planPath = join(settings.planDirectory, batchId + '.json');
+      // An existing conflicting plan still fails before any host work. The immutable plan itself is
+      // only published after the dedicated host proved ready, so a readiness failure cannot orphan it.
+      await checkPlan(planPath, bytes);
       const binding = await ensureWorker(settings, profileDigest, signal);
+      await publishPlan(planPath, bytes);
       return { batchId, plan, planSha256: sha(bytes), planDigest: sha(JSON.stringify(plan)), binding };
     });
   }

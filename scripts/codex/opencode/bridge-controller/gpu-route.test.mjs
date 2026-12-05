@@ -390,6 +390,20 @@ test('never provisions a CUDA lease for a cloud, missing, or different owner rou
   }
 });
 
+test('a dedicated host that stays unready surfaces as a retryable error, never as gpu_unavailable', async () => {
+  const f = fixture();
+  f.options.provision = async () => {
+    throw Object.assign(
+      Error('The dedicated ControlHost is alive but its job store or engine is not ready: parked cleanup'),
+      { code: 'gpu_control_host_unready', retryable: true });
+  };
+  await assert.rejects(createGpuRoute(f.options).recognize(f.workflow, f.save, f.context),
+    error => error.code === 'gpu_control_host_unready' && error.retryable === true &&
+      /parked cleanup/.test(error.message));
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.workflow.routeState, null, 'no admission is saved for an unready host');
+});
+
 test('read-only reconciliation reads the recorded admission for the holder and never starts a batch', async () => {
   const f = fixture();
   f.workflow.files.forEach(file => { file.status = 'recognizing'; });

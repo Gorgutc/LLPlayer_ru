@@ -219,6 +219,10 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
             signal: context?.signal });
         } catch (cause) {
           if (cause?.name === 'AbortError') throw cause;
+          // A dedicated host that is alive but not ready was already stopped and restarted once.
+          // Keep the retryable code and the concrete reason so the caller can retry the batch.
+          if (cause?.code === 'gpu_control_host_unready')
+            throw Object.assign(error('gpu_control_host_unready', cause.message), { retryable: true });
           throw unavailable('A trusted dedicated CUDA ControlHost and broker plan are not available.');
         }
         state = {
