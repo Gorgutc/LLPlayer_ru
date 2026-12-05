@@ -66,6 +66,7 @@ function fixture({ detectAsrOmissions } = {}) {
         assert.equal(args.batchId, workflow.workflowId);
         assert.equal(args.sessionId, sessionId);
         assert.equal(args.expectedPlanDigest, digest(plan));
+        assert.equal(args.preemptible, false, 'a bridge batch never opts into foreground preemption');
         return settlement;
       },
       async status() { calls.push('status'); return settlement; },
@@ -227,6 +228,22 @@ test('the first start waits for the terminal awaitingTranslation receipt and nev
   assert.ok(result.files.every(file => file.draft));
   assert.equal(f.calls.filter(call => call === 'run').length, 1);
   assert.equal(f.calls.filter(call => call === 'status').length, 0);
+});
+
+test('a first start that resolves without a terminal receipt is unconfirmed, never pending', async () => {
+  const f = fixture();
+  f.options.broker.run = async args => {
+    f.calls.push('run');
+    assert.equal(args.signal, undefined, 'the start must not inherit the tool abort signal');
+    assert.equal(args.preemptible, false);
+    return null;
+  };
+  const route = createGpuRoute(f.options);
+  await assert.rejects(route.recognize(f.workflow, f.save, f.context), { code: 'gpu_settlement_unconfirmed' });
+  assert.equal(f.workflow.routeState.phase, 'admission_pending');
+  assert.equal(f.workflow.routeState.startFailure.code, 'gpu_settlement_unconfirmed');
+  assert.equal(f.calls.filter(call => call === 'status').length, 0);
+  assert.deepEqual(f.calls, ['provision', 'save', 'run', 'save']);
 });
 
 test('possible dispatch or incomplete recovery proofs keep admission open without a worker journal', async t => {

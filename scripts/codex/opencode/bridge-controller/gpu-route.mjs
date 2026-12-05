@@ -231,11 +231,17 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       // MCP tool signal: the lease outlives the request, so a request end must not
       // cancel it. Later calls, including after an OpenCode restart, reconcile the
       // same saved admission by status and never start a second batch.
-      const startBinding = { ...brokerBinding, signal: undefined };
+      // A bridge batch is a walk-away run: it is never preemptible, so an orchestrator or child
+      // chat that arrives while the batch waits on the lease cannot cancel it.
+      const startBinding = { ...brokerBinding, preemptible: false, signal: undefined };
       let settlement;
       let journal;
       try {
         settlement = firstAttempt ? await broker.run(startBinding) : await broker.status(brokerBinding);
+        // A first start that resolves without a receipt is an unconfirmed start, never a pending
+        // workflow: only a saved admission may be reconciled later by status.
+        if (firstAttempt && settlement == null)
+          throw unsettled('The GPU start returned without a terminal receipt.');
         // The installed batch client can return a terminal receipt without the dispatch outcome.
         if (firstAttempt && settlement?.cleanup?.notRequired === true && settlement.submitOutcome === undefined) {
           const terminal = await broker.status(brokerBinding);
@@ -262,6 +268,7 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
         }
         throw unsettled('The original GPU batch could not be read back. Keep its saved admission and inspect it before retry.');
       }
+      // Only a saved admission reconciled by status can still be pending, never a first start.
       if (settlement === null) return {
         pending: true,
         error: {
