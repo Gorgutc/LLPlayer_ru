@@ -205,6 +205,15 @@ async function observeProcessImage(pid, signal) {
   return readWindowsEvidence(`(Get-Process -Id ${pid} -ErrorAction Stop).Path`, signal);
 }
 
+async function observeProcessStart(pid, signal) {
+  // Freshness evidence for an adopted host; unknown on non-Windows or a raced exit.
+  const output = await readWindowsEvidence(
+    `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ')`,
+    signal);
+  return typeof output === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z$/.test(output) &&
+    Number.isFinite(Date.parse(output)) ? output : undefined;
+}
+
 async function observeBoot(signal) {
   // Match the broker's independent Windows boot counter and UTC boot-time evidence.
   const output = await readWindowsEvidence(String.raw`
@@ -301,7 +310,8 @@ export function createGpuProvision({
   settingsFile,
   desktopPointer = join(homedir(), 'Applications', 'LLPlayer-Avalonia-TestBuild', 'current.json'),
   workerReceipt, registryDir, withLock, fetchImpl = fetch, launch = detachedLaunch, readProcess = observeProcess,
-  readProcessImage = observeProcessImage, readBoot = observeBoot, stopProcess = terminateProcess,
+  readProcessImage = observeProcessImage, readProcessStart = observeProcessStart, readBoot = observeBoot,
+  stopProcess = terminateProcess,
   startupAttempts = 100, startupTickMs = 250, startupDeadlineMs = 35000, wait = delay,
   readinessAttempts = 2, readinessTickMs = 250, stopAttempts = 40, stopTickMs = 250,
 } = {}) {
@@ -312,11 +322,15 @@ export function createGpuProvision({
   const registryPath = join(registryDir, 'dedicated-gpu-worker.json');
   const save = worker => stageFile(registryPath, JSON.stringify(worker) + '\n', rename);
 
-  function matchesDiscovery(discovery, settings, worker) {
+  function matchesLiveDiscovery(discovery, settings) {
     return discovery.apiVersion === 1 && discovery.profileId === 'default' && uuid.test(discovery.instanceId ?? '') &&
-      discovery.processId === worker.processId && (!worker.instanceId || discovery.instanceId === worker.instanceId) &&
-      samePath(discovery.configDirectory, settings.configDirectory) &&
+      validPid(discovery.processId) && samePath(discovery.configDirectory, settings.configDirectory) &&
       /^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(discovery.address ?? '') && /^[a-f0-9]{64}$/i.test(discovery.credential ?? '');
+  }
+
+  function matchesDiscovery(discovery, settings, worker) {
+    return matchesLiveDiscovery(discovery, settings) && discovery.processId === worker.processId &&
+      (!worker.instanceId || discovery.instanceId === worker.instanceId);
   }
 
   async function authenticate(settings, worker, signal) {
@@ -372,9 +386,11 @@ export function createGpuProvision({
     await handle.close();
   }
 
-  async function probeReady(settings, instanceId, request, signal, engineDeadline) {
+  async function probeReady(settings, instanceId, request, signal, engineDeadline, checkEngine = true) {
     signal?.throwIfAborted();
-    await assertWorkerFiles(settings, signal, engineDeadline);
+    // An adopted host answers its own state endpoint; its startup engine log may never be
+    // rewritten, so the file heuristic cannot prove anything about it.
+    if (checkEngine) await assertWorkerFiles(settings, signal, engineDeadline);
     let state;
     try { state = await request('/v1/state?profileId=default', undefined, signal); }
     catch (error) {
@@ -387,10 +403,10 @@ export function createGpuProvision({
     return state;
   }
 
-  async function awaitReady(settings, instanceId, request, signal, engineDeadline = 0) {
+  async function awaitReady(settings, instanceId, request, signal, engineDeadline = 0, checkEngine = true) {
     let last;
     for (let attempt = 0; attempt < readinessAttempts; attempt++) {
-      try { return await probeReady(settings, instanceId, request, signal, engineDeadline); }
+      try { return await probeReady(settings, instanceId, request, signal, engineDeadline, checkEngine); }
       catch (error) { signal?.throwIfAborted(); last = error; }
       if (attempt + 1 < readinessAttempts) await wait(readinessTickMs, undefined, { signal });
     }
@@ -422,6 +438,60 @@ export function createGpuProvision({
       (worker.phase !== 'ready' || uuid.test(worker.instanceId ?? '')), 'The dedicated GPU controller registry changed');
   }
 
+  // The registry can outlive the host that wrote it (a reboot, a crash, or a relocated state
+  // root), and it can also survive a host the controller itself launched but never recorded as
+  // ready. Before the stale record is trusted, adopt the host that is actually live in the
+  // configured state directory: verified process, matching /v1/identity, and an idle/terminal
+  // job state. A different boot necessarily yields a different live instance, so the recorded
+  // boot identity needs no separate probe. Adoption only rewrites the registry; it never stops,
+  // restarts, or relaunches.
+  async function adoptLiveHost(settings, profileDigest, worker, signal) {
+    const discovery = await readJson(settings.discoveryFile, 16384, true);
+    if (!discovery || !matchesLiveDiscovery(discovery, settings)) return undefined;
+    if (worker?.phase === 'ready' && discovery.processId === worker.processId &&
+      discovery.instanceId === worker.instanceId && samePath(worker.configDirectory, settings.configDirectory) &&
+      samePath(worker.stateDirectory, settings.stateDirectory))
+      return undefined;
+    // A recorded PID may be reused by an unrelated program; only a live descriptor is trusted.
+    if (await readProcess(discovery.processId) !== 'active') return undefined;
+    signal?.throwIfAborted();
+    const request = hostRequest(fetchImpl, discovery);
+    let identity;
+    try { identity = await request('/v1/identity', undefined, signal); }
+    catch (cause) {
+      signal?.throwIfAborted();
+      throw Object.assign(unready('The live dedicated ControlHost did not answer its identity probe', false), { cause });
+    }
+    if (!(identity.apiVersion === 1 && identity.instanceId === discovery.instanceId &&
+      identity.processId === discovery.processId && samePath(identity.stateDirectory, settings.stateDirectory)))
+      throw identityConflict('The live dedicated ControlHost identity changed');
+    // A busy or parked host is alive but not ready: fail closed, never stop it, never orphan a plan.
+    await probeReady(settings, identity.instanceId, request, signal, 0, false);
+    const boot = await readBoot(signal);
+    signal?.throwIfAborted();
+    const processStartedAt = await readProcessStart(discovery.processId, signal);
+    signal?.throwIfAborted();
+    let binarySha256 = shaPattern.test(worker?.binarySha256 ?? '') ? worker.binarySha256.toLowerCase() : undefined;
+    if (!binarySha256) {
+      const image = await readProcessImage(discovery.processId, signal);
+      need(absoluteLocal(image) && basename(image).toLowerCase() === workerExecutable.toLowerCase(),
+        'The live dedicated ControlHost build is not verifiable');
+      binarySha256 = await fileSha(image, signal);
+    }
+    const adopted = {
+      schema: 1, phase: 'ready',
+      launchId: uuid.test(worker?.launchId ?? '') ? worker.launchId : randomUUID(),
+      configDirectory: settings.configDirectory, stateDirectory: settings.stateDirectory,
+      profileDigest, binarySha256, processId: discovery.processId, instanceId: discovery.instanceId,
+      address: discovery.address, ...(validBoot(boot) ? { bootIdentity: boot } : {}),
+      ...(typeof processStartedAt === 'string' ? { processStartedAt } : {}),
+      adoptedAt: new Date().toISOString(),
+    };
+    await save(adopted);
+    return { instanceId: adopted.instanceId, processId: adopted.processId,
+      configDirectory: adopted.configDirectory, stateDirectory: adopted.stateDirectory };
+  }
+
   async function startHost(settings, profileDigest, signal) {
     const health = await responseJson(await fetchImpl('http://127.0.0.1:1236/healthz',
       { redirect: 'error', signal: AbortSignal.timeout(8000) }));
@@ -447,7 +517,13 @@ export function createGpuProvision({
 
   async function ensureWorker(settings, profileDigest, signal) {
     let worker = await readJson(registryPath, 16384, true);
-    if (worker) checkRegistry(worker, settings);
+    if (worker) {
+      // An unconfirmed launch is resolved below by its boot evidence, never by adoption.
+      const adopted = worker.phase === 'launching' ? undefined :
+        await adoptLiveHost(settings, profileDigest, worker, signal);
+      if (adopted) return adopted;
+      checkRegistry(worker, settings);
+    }
     if (worker?.phase === 'launching') {
       const prior = worker.bootIdentity;
       const current = workerReceipt && prior ? await readBoot(signal) : undefined;
@@ -476,7 +552,7 @@ export function createGpuProvision({
           }
           if (authenticated) {
             let stale;
-            try { await awaitReady(settings, worker.instanceId, authenticated.request, signal); }
+            try { await awaitReady(settings, worker.instanceId, authenticated.request, signal, 0, !worker.adoptedAt); }
             catch (error) {
               signal?.throwIfAborted();
               // A host that reports another owner or a live foreign batch is never stopped.
