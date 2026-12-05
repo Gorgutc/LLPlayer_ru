@@ -421,6 +421,31 @@ test('read-only reconciliation reads the recorded admission for the holder and n
   assert.equal(await route.reconcile({ ...f.workflow, workflowId: id(999) }), null);
 });
 
+test('an admission with neither a broker record nor a batch journal is reported unconfirmed', async () => {
+  const f = fixture();
+  f.workflow.files.forEach(file => { file.status = 'recognizing'; });
+  f.options.broker.run = async () => { f.calls.push('run'); throw Error('connection lost'); };
+  const realJournal = f.options.readBrokerJournal;
+  let journalReader = realJournal;
+  f.options.readBrokerJournal = (...args) => journalReader(...args);
+  const route = createGpuRoute(f.options);
+  await assert.rejects(route.recognize(f.workflow, f.save, f.context), { code: 'gpu_settlement_unconfirmed' });
+  f.options.broker.status = async () => {
+    throw Object.assign(Error('The broker did not find the original GPU admission.'), {
+      code: 'gpu_admission_unconfirmed', retryable: true,
+    });
+  };
+  journalReader = async () => { throw Object.assign(Error('ENOENT: no such file'), { code: 'ENOENT' }); };
+  assert.deepEqual(await route.reconcile(f.workflow), { unconfirmed: true });
+  assert.equal(f.calls.filter(call => call === 'run').length, 1, 'reconciliation never starts a batch');
+  // A surviving batch journal is proof the batch may still own the host: keep the admission.
+  journalReader = realJournal;
+  assert.equal(await route.reconcile(f.workflow), null);
+  // Any other broker failure stays a hard error, never an abandonment.
+  f.options.broker.status = async () => { throw Error('Broker status read failed with HTTP 503'); };
+  await assert.rejects(route.reconcile(f.workflow), /HTTP 503/);
+});
+
 test('dedicated transport binds job, draft revision and output and resumes a saved export ID', async () => {
   const media = resolve('controller-fixture', 'episode.mp4');
   const path = resolve('controller-fixture', 'episode.ru.srt');

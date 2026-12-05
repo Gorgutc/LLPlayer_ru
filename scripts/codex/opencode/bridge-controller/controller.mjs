@@ -253,30 +253,40 @@ export function createBridgeController({
   // A saved GPU admission may already be terminal in the broker while its journal
   // still says "recognizing". Reconcile the exact recorded owner read-only; never
   // use the caller session. A terminal batch releases the claim for a separate retry.
-  async function reconcileHolder(workflowId, path) {
+  // If the recorded owner is gone and the broker holds neither a record nor a batch
+  // journal for the admission, no GPU work can own the source: the draft is kept,
+  // the source becomes actionable and the claim is released below.
+  async function reconcileHolder(workflowId, matches, record = null) {
     const route = routes?.gpu;
     if (typeof route?.reconcile !== 'function') return null;
     const result = await store.withLock(workflowId, async ({ read, write }) => {
       const holder = await read();
       if (holder?.workflowId !== workflowId || holder.compute !== 'gpu' || holder.recognized ||
         holder.routeState?.phase !== 'admission_pending') return null;
-      const file = holderFile(holder, path);
+      const file = holder?.files?.find(item => typeof item.mediaPath === 'string' && matches(item));
       if (!file || !holdsMedia(holder, file)) return holder;
       let reconciled;
       try { reconciled = await route.reconcile(holder); }
       catch { return null; }
-      if (!reconciled?.settlement) return null;
+      if (!reconciled?.settlement && !(reconciled?.unconfirmed === true && record &&
+        ownerLiveness(record) !== 'alive' && file.status === 'recognizing')) return null;
+      const abandoned = !reconciled?.settlement;
       for (const item of holder.files) {
         if (item.status !== 'recognizing') continue;
         item.status = 'needsReview';
-        item.error = {
+        item.error = abandoned ? {
+          code: 'gpu_admission_unconfirmed',
+          message: 'The GPU admission has no broker record or batch journal. The saved draft is kept; retry this source separately.',
+          retryable: true,
+        } : {
           code: 'gpu_recognition_not_completed',
           message: 'The GPU batch ended before recognition finished for this source. Retry this source separately.',
           retryable: true,
         };
       }
       holder.recognized = true;
-      holder.routeState = { ...holder.routeState, phase: 'settled', terminalFiles: reconciled.settlement.files };
+      holder.routeState = { ...holder.routeState, phase: 'settled',
+        terminalFiles: reconciled?.settlement?.files ?? [] };
       holder.error = undefined;
       holder.status = summary(holder).status;
       await write(holder);
@@ -302,7 +312,8 @@ export function createBridgeController({
           let holder = await store.read(previous.workflowId);
           let file = holderFile(holder, path);
           if (holder?.workflowId !== previous.workflowId || !file || holdsMedia(holder, file)) {
-            holder = await reconcileHolder(previous.workflowId, path) ?? holder;
+            holder = await reconcileHolder(previous.workflowId,
+              item => keyPath(item.mediaPath) === path, previous) ?? holder;
             file = holderFile(holder, path);
           }
           if (holder?.workflowId === previous.workflowId && file && holdsMedia(holder, file)) {
@@ -339,7 +350,8 @@ export function createBridgeController({
             let previous = await store.read(id);
             const held = () => previous?.files?.some(file =>
               typeof file.mediaPath === 'string' && keyPath(file.mediaPath) === path && holdsMedia(previous, file));
-            if (held()) previous = await reconcileHolder(id, path) ?? previous;
+            if (held()) previous = await reconcileHolder(id,
+              item => keyPath(item.mediaPath) === path) ?? previous;
             if (held()) throw mediaConflict();
           }
         }
@@ -737,7 +749,8 @@ export function createBridgeController({
           const record = await read();
           if (!record || !idPattern.test(record.workflowId ?? '')) return;
           if (ownerLiveness(record) === 'alive') return;
-          const holder = await store.read(record.workflowId);
+          const holder = await reconcileHolder(record.workflowId,
+            item => mediaClaimKey(item.mediaPath) === key, record) ?? await store.read(record.workflowId);
           const file = holder?.files?.find(item =>
             typeof item.mediaPath === 'string' && mediaClaimKey(item.mediaPath) === key);
           if (stalePolicy(holder, file) === 'release') await store.remove(key);

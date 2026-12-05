@@ -1179,6 +1179,140 @@ test('a stale claim with an active GPU route keeps the source claimed', async t 
   assert.deepEqual(f.calls, []);
 });
 
+test('a stale admission with neither broker record nor batch journal releases the source and keeps its draft', async t => {
+  const [mediaPath] = request('gpu').mediaPaths;
+  const holderId = 'c0d89309-7cac-4e8d-aec8-24e7e5ea465b';
+  const oldSession = 'ses_old_dead';
+  const draftId = '7ee351af-1263-4adf-8494-4d19d238d7b4';
+  const identity = { bootId: 'boot-current', processStartedAt: 4242, ownerPid: process.pid };
+  let verdict = 'unconfirmed';
+  const reconciliations = [];
+  const f = await fixture(t, { identity, routes: { gpu: {
+    async recognize(workflow, save) {
+      f.calls.push('recognize');
+      await save({ phase: 'admission_pending', batchId: workflow.workflowId });
+      const [source] = workflow.files;
+      return { files: [{ mediaPath: source.mediaPath, draft: draftFor(source.mediaPath) }] };
+    },
+    async reconcile(workflow) {
+      reconciliations.push([workflow.workflowId, workflow.routeState.sessionId, workflow.files[0].status]);
+      return verdict === 'unconfirmed' ? { unconfirmed: true } : null;
+    },
+  } } });
+  const claimKey = claimKeyFor(mediaPath);
+  const draft = draftFor(mediaPath);
+  await f.store.withLock(holderId, ({ write }) => write({
+    workflowId: holderId, sessionId: oldSession, compute: 'gpu', targetLanguage: 'ru',
+    recognized: false, status: 'recognizing', tokenKey: 'b'.repeat(64), mediaClaimVersion: 1,
+    files: [{ mediaPath, sourceRevision: 'e'.repeat(64), streamIndex: 1, sourceLanguage: 'en',
+      status: 'recognizing', draftId, nextOffset: 0, accepted: [], pageSize: 2, draft }],
+    routeState: { schema: 1, kind: 'gpu', phase: 'admission_pending', batchId: holderId, sessionId: oldSession,
+      provider: 'strata', model: 'qwen3.8-flash-next-unsloth-ud-q4_k_xl',
+      binding: { instanceId: '22d381db-167b-413f-b1d7-4db9836dce20' }, plan: {}, planDigest: 'a'.repeat(64) },
+  }));
+  await f.store.withLock(claimKey, ({ write }) => write({ workflowId: holderId, owner: {
+    bootId: 'boot-previous', processStartedAt: 1, ownerPid: 1234567, sessionId: oldSession,
+    claimedAt: '2026-12-04T20:20:34.000Z' } }));
+
+  // A broker record or batch journal that still exists keeps the claim while work may exist.
+  verdict = 'active';
+  const blocked = await f.create().start(request('gpu'), { sessionID: 'ses_replacement_owner' });
+  assert.equal(blocked.error?.code, 'media_workflow_active');
+  assert.equal((await f.store.withLock(claimKey, ({ read }) => read())).workflowId, holderId);
+  assert.equal((await f.store.read(holderId)).recognized, false);
+  assert.deepEqual(f.calls, []);
+
+  verdict = 'unconfirmed';
+  const started = await f.create().start(request('gpu'), { sessionID: 'ses_replacement_owner' });
+  assert.notEqual(started.workflowId, holderId);
+  assert.equal(started.files[0].status, 'awaitingTranslation');
+  assert.deepEqual(f.calls, ['recognize']);
+  const holder = await f.store.read(holderId);
+  assert.equal(holder.recognized, true);
+  assert.equal(holder.status, 'needsReview');
+  assert.equal(holder.routeState.phase, 'settled');
+  assert.equal(holder.files[0].status, 'needsReview');
+  assert.equal(holder.files[0].error.code, 'gpu_admission_unconfirmed');
+  assert.equal(holder.files[0].error.retryable, true);
+  assert.equal(holder.files[0].draftId, draftId);
+  assert.deepEqual(holder.files[0].draft.revision, draft.revision);
+  assert.deepEqual(holder.files[0].draft.sourceCues, draft.sourceCues);
+  assert.equal((await f.store.withLock(claimKey, ({ read }) => read())).workflowId, started.workflowId);
+  assert.deepEqual(f.calls, ['recognize']);
+  assert.ok(reconciliations.length >= 2);
+  assert.ok(reconciliations.every(([id, session, status]) =>
+    id === holderId && session === oldSession && status === 'recognizing'));
+});
+
+test('an admission pending with a batch journal or broker record keeps its source claimed', async t => {
+  const [mediaPath] = request('gpu').mediaPaths;
+  const holderId = 'c0d89309-7cac-4e8d-aec8-24e7e5ea465b';
+  const oldSession = 'ses_old_dead';
+  const identity = { bootId: 'boot-current', processStartedAt: 4242, ownerPid: process.pid };
+  const f = await fixture(t, { identity, routes: { gpu: {
+    async recognize() { throw Error('Recognition must not start while the batch may exist'); },
+    async reconcile() { return null; },
+  } } });
+  const claimKey = claimKeyFor(mediaPath);
+  await f.store.withLock(holderId, ({ write }) => write({
+    workflowId: holderId, sessionId: oldSession, compute: 'gpu', targetLanguage: 'ru',
+    recognized: false, status: 'recognizing', tokenKey: 'b'.repeat(64), mediaClaimVersion: 1,
+    files: [{ mediaPath, sourceRevision: 'e'.repeat(64), streamIndex: 1, sourceLanguage: 'en', status: 'recognizing' }],
+    routeState: { schema: 1, kind: 'gpu', phase: 'admission_pending', batchId: holderId, sessionId: oldSession,
+      provider: 'strata', model: 'qwen3.8-flash-next-unsloth-ud-q4_k_xl',
+      binding: { instanceId: '22d381db-167b-413f-b1d7-4db9836dce20' }, plan: {}, planDigest: 'a'.repeat(64) },
+  }));
+  await f.store.withLock(claimKey, ({ write }) => write({ workflowId: holderId, owner: {
+    bootId: 'boot-previous', processStartedAt: 1, ownerPid: 1234567, sessionId: oldSession,
+    claimedAt: '2026-12-04T20:20:34.000Z' } }));
+
+  const blocked = await f.create().start(request('gpu'), { sessionID: 'ses_replacement_owner' });
+  assert.equal(blocked.error?.code, 'media_workflow_active');
+  assert.equal((await f.store.withLock(claimKey, ({ read }) => read())).workflowId, holderId);
+  const holder = await f.store.read(holderId);
+  assert.equal(holder.recognized, false);
+  assert.equal(holder.files[0].status, 'recognizing');
+  assert.equal(holder.files[0].error, undefined);
+  assert.deepEqual(f.calls, []);
+});
+
+test('startup cleanup releases a stale unconfirmed admission but keeps its draft', async t => {
+  const [mediaPath] = request('gpu').mediaPaths;
+  const holderId = 'c0d89309-7cac-4e8d-aec8-24e7e5ea465b';
+  const oldSession = 'ses_old_dead';
+  const draftId = '7ee351af-1263-4adf-8494-4d19d238d7b4';
+  const identity = { bootId: 'boot-current', processStartedAt: 4242, ownerPid: process.pid };
+  const reconciliations = [];
+  const f = await fixture(t, { identity, routes: { gpu: {
+    async recognize() { throw Error('Recognition must not start during startup cleanup'); },
+    async reconcile(workflow) { reconciliations.push(workflow.workflowId); return { unconfirmed: true }; },
+  } } });
+  const claimKey = claimKeyFor(mediaPath);
+  const draft = draftFor(mediaPath);
+  await f.store.withLock(holderId, ({ write }) => write({
+    workflowId: holderId, sessionId: oldSession, compute: 'gpu', targetLanguage: 'ru',
+    recognized: false, status: 'recognizing', tokenKey: 'b'.repeat(64), mediaClaimVersion: 1,
+    files: [{ mediaPath, sourceRevision: 'e'.repeat(64), streamIndex: 1, sourceLanguage: 'en',
+      status: 'recognizing', draftId, nextOffset: 0, accepted: [], pageSize: 2, draft }],
+    routeState: { schema: 1, kind: 'gpu', phase: 'admission_pending', batchId: holderId, sessionId: oldSession,
+      provider: 'strata', model: 'qwen3.8-flash-next-unsloth-ud-q4_k_xl',
+      binding: { instanceId: '22d381db-167b-413f-b1d7-4db9836dce20' }, plan: {}, planDigest: 'a'.repeat(64) },
+  }));
+  await f.store.withLock(claimKey, ({ write }) => write({ workflowId: holderId, owner: {
+    bootId: 'boot-previous', processStartedAt: 1, ownerPid: 1234567, sessionId: oldSession,
+    claimedAt: '2026-12-04T20:20:34.000Z' } }));
+
+  await f.create().recoverClaims();
+  assert.equal(await f.store.withLock(claimKey, ({ read }) => read()), null);
+  const holder = await f.store.read(holderId);
+  assert.equal(holder.files[0].status, 'needsReview');
+  assert.equal(holder.files[0].error.code, 'gpu_admission_unconfirmed');
+  assert.equal(holder.files[0].draftId, draftId);
+  assert.deepEqual(holder.files[0].draft.sourceCues, draft.sourceCues);
+  assert.deepEqual(reconciliations, [holderId]);
+  assert.deepEqual(f.calls, []);
+});
+
 test('a live owner session keeps the media conflict instead of adopting its draft', async t => {
   const [mediaPath] = request('gpu').mediaPaths;
   const holderId = 'c0d89309-7cac-4e8d-aec8-24e7e5ea465b';

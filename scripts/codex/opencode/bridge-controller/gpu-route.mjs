@@ -183,7 +183,17 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
     ownedState(state, workflow, route, files);
     const binding = { batchId: state.batchId, sessionId: state.sessionId, provider: state.provider,
       model: state.model, expectedPlanDigest: state.planDigest };
-    const settlement = await broker.status(binding);
+    let settlement;
+    try { settlement = await broker.status(binding); }
+    catch (cause) {
+      if (cause?.code !== 'gpu_admission_unconfirmed') throw cause;
+      // The broker has no record of this admission. A batch journal in the reviewed
+      // broker state is the only remaining proof the batch could own the host, so the
+      // admission stays open until it is gone. Only a complete absence is unconfirmed.
+      try { await readBrokerJournal(binding); }
+      catch (error) { if (error?.code === 'ENOENT') return { unconfirmed: true }; throw error; }
+      return null;
+    }
     if (settlement === null) return null;
     const journal = settlement.submitOutcome === 'not_sent' ? undefined : await readBrokerJournal(binding);
     verifyTerminal(settlement, journal, state);
