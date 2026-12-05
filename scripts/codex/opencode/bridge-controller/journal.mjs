@@ -79,5 +79,18 @@ export function createWorkflowStore(directory) {
     }
   }
 
-  return { read, withLock, withLocks, legacyWorkflows };
+  async function remove(key) {
+    try { await unlink(files(key).journal); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+
+  async function claimKeys() {
+    let entries;
+    try { entries = await readdir(root, { withFileTypes: true }); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+    return entries.filter(entry => entry.isFile() && /^media-[a-f0-9]{58}\.json$/.test(entry.name))
+      .map(entry => entry.name.slice(0, -5));
+  }
+
+  return { read, withLock, withLocks, legacyWorkflows, remove, claimKeys };
 }

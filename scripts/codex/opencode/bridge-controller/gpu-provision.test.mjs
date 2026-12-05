@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -14,6 +14,7 @@ const requestId = '7aaabbed-cdef-4abc-8aba-aabbccdd0002';
 const instanceId = '7aaabbed-cdef-4abc-8aba-aabbccdd0003';
 const otherInstance = '7aaabbed-cdef-4abc-8aba-aabbccdd0004';
 const owner = 'LLPlayer.Avalonia.DesktopTest';
+const stale = new Date('2020-01-01T00:00:00.000Z');
 const sha = value => createHash('sha256').update(value).digest('hex');
 const writeJson = (file, value) => writeFile(file, JSON.stringify(value));
 
@@ -44,8 +45,14 @@ async function fixture(testContext) {
   const settingsFile = join(root, 'broker.json');
   const mediaPath = join(root, 'course one.mp4');
   const source = 'exact source bytes';
-  for (const directory of [join(payloadPath, 'FFmpeg'), join(discovery, '..'), configDirectory, plans, batches, registryDir])
+  for (const directory of [join(payloadPath, 'FFmpeg'), join(discovery, '..'), configDirectory, plans, batches, registryDir,
+    join(stateDirectory, 'Automation')])
     await mkdir(directory, { recursive: true });
+  const engineLog = join(stateDirectory, 'control-engine.log');
+  const jobStore = join(stateDirectory, 'Automation', 'jobs.sqlite');
+  await writeFile(engineLog, '');
+  await utimes(engineLog, stale, stale);
+  await writeFile(jobStore, 'sqlite job store');
   const binarySource = 'broker-only worker executable';
   const executable = join(payloadPath, 'LLPlayer.ControlHost.exe');
   const dll = join(payloadPath, 'LLPlayer.ControlHost.dll');
@@ -64,9 +71,10 @@ async function fixture(testContext) {
   await writeFile(mediaPath, source);
   const files = [{ mediaPath, streamIndex: 0, sourceLanguage: 'en', sourceRevision: sha(source).toUpperCase(), requestId }];
 
-  const calls = []; const spawns = [];
+  const calls = []; const spawns = []; const stops = [];
   const state = { pid: 3412, instanceId, active: false, reusedPid: null, identityReady: true, brokerBusy: false,
-    crashBeforePid: false };
+    crashBeforePid: false, jobs: [], sessions: [], stateFails: false, stateOwner: null,
+    keepEngineStale: false, refuseStop: false, stopExits: true, engineDelayMs: 0 };
   const binding = () => ({ apiVersion: 1, profileId: 'default', instanceId: state.instanceId, processId: state.pid,
     configDirectory, address: 'http://127.0.0.1:12321', credential: 'a'.repeat(64) });
   let lock = Promise.resolve();
@@ -78,13 +86,26 @@ async function fixture(testContext) {
   };
   const options = {
     settingsFile, desktopPointer, registryDir, withLock, startupAttempts: 2, startupTickMs: 1, wait: async () => {},
+    readinessAttempts: 1, stopAttempts: 2, stopTickMs: 1,
     readBoot: async () => undefined,
     async launch(worker) {
       spawns.push(worker);
       state.active = true;
+      state.jobs = [];
+      state.sessions = [];
       await writeJson(discovery, binding());
+      if (!state.keepEngineStale) {
+        if (state.engineDelayMs > 0) setTimeout(() => void writeFile(engineLog, ''), state.engineDelayMs);
+        else await writeFile(engineLog, '');
+      }
       if (state.crashBeforePid) throw new Error('spawn outcome unknown');
       return state.pid;
+    },
+    async stopProcess(pid) {
+      stops.push(pid);
+      if (state.refuseStop) return false;
+      if (state.stopExits) state.active = false;
+      return true;
     },
     readProcess: pid => (state.active && pid === state.pid) || pid === state.reusedPid ? 'active' : 'ended',
     async fetchImpl(url, init) {
@@ -98,11 +119,16 @@ async function fixture(testContext) {
         if (!state.identityReady) return Response.json({}, { status: 409 });
         return Response.json({ apiVersion: 1, instanceId: state.instanceId, processId: state.pid, stateDirectory });
       }
+      if (url.endsWith('/state?profileId=default')) {
+        if (state.stateFails) return Response.json({}, { status: 503 });
+        return Response.json({ instanceId: state.stateOwner ?? state.instanceId, profileId: 'default',
+          sessions: state.sessions, jobs: state.jobs });
+      }
       return Response.json({ cueCount: 2 });
     },
   };
-  return { provision: () => createGpuProvision(options), state, files, calls, spawns, binding, discovery, executable, dll,
-    options, plans, registryDir, recognition, configDirectory, stateDirectory, stateRoot };
+  return { provision: () => createGpuProvision(options), state, files, calls, spawns, stops, binding, discovery, executable,
+    dll, options, plans, batches, registryDir, recognition, configDirectory, stateDirectory, stateRoot, engineLog, jobStore };
 }
 
 const prepare = (fixture, id = batchId) => fixture.provision().prepare({ batchId: id, targetLanguage: 'ru', files: fixture.files });
@@ -363,4 +389,103 @@ test('an ambiguous pinned launch can restart only after a confirmed newer Window
   assert.equal((await prepare(f)).binding.instanceId, instanceId);
   assert.equal(f.spawns.length, 1);
   assert.deepEqual(JSON.parse(await readFile(registry)).bootIdentity, boot);
+});
+
+const planExists = async (f, id) => readFile(join(f.plans, id + '.json'));
+
+test('a fresh idle host is reused without a watchdog stop', async t => {
+  const f = await fixture(t);
+  const first = await prepare(f);
+  const second = await prepare(f, otherBatch);
+  assert.equal(f.spawns.length, 1);
+  assert.deepEqual(f.stops, []);
+  assert.equal(second.binding.instanceId, first.binding.instanceId);
+  assert.ok(await planExists(f, otherBatch));
+});
+
+test('a just-launched host may still be starting its engine without a watchdog restart', async t => {
+  const f = await fixture(t);
+  f.state.engineDelayMs = 25;
+  const prepared = await prepare(f);
+  assert.equal(f.spawns.length, 1);
+  assert.deepEqual(f.stops, []);
+  assert.equal(prepared.binding.instanceId, instanceId);
+  assert.ok(await planExists(f, batchId));
+});
+
+test('a stale engine log on a live host is stopped and relaunched once before the plan exists', async t => {
+  const f = await fixture(t);
+  f.options.readProcessImage = async pid => pid === f.state.pid ? f.executable : undefined;
+  await prepare(f);
+  assert.equal(f.spawns.length, 1);
+  await utimes(f.engineLog, stale, stale);
+  const next = await prepare(f, otherBatch);
+  assert.deepEqual(f.stops, [f.state.pid]);
+  assert.equal(f.spawns.length, 2);
+  assert.equal(next.binding.instanceId, instanceId);
+  assert.ok(await planExists(f, otherBatch));
+});
+
+test('a parked cleanup job is cleared by one watchdog restart', async t => {
+  const f = await fixture(t);
+  f.options.readProcessImage = async pid => pid === f.state.pid ? f.executable : undefined;
+  await prepare(f);
+  f.state.jobs = [{ status: 'awaitingCleanup' }, { status: 'awaitingTranslation' }];
+  const next = await prepare(f, otherBatch);
+  assert.deepEqual(f.stops, [f.state.pid]);
+  assert.equal(f.spawns.length, 2);
+  assert.equal(next.binding.instanceId, instanceId);
+  assert.ok(await planExists(f, otherBatch));
+});
+
+test('a live batch on the host fails closed and is never stopped', async t => {
+  const f = await fixture(t);
+  await prepare(f);
+  f.state.jobs = [{ status: 'running' }];
+  await assert.rejects(prepare(f, otherBatch),
+    error => error.code === 'gpu_control_host_unready' && error.retryable === true);
+  assert.deepEqual(f.stops, []);
+  assert.equal(f.spawns.length, 1);
+  await assert.rejects(planExists(f, otherBatch), { code: 'ENOENT' });
+  await assert.rejects(readFile(join(f.batches, otherBatch + '.json')), { code: 'ENOENT' });
+});
+
+test('a host that cannot answer its job store probe fails closed without a kill', async t => {
+  const f = await fixture(t);
+  f.options.readProcessImage = async pid => pid === f.state.pid ? f.executable : undefined;
+  f.state.stateFails = true;
+  await assert.rejects(prepare(f),
+    error => error.code === 'gpu_control_host_unready' && error.retryable === true && error.restartable === false);
+  assert.deepEqual(f.stops, []);
+  assert.equal(f.spawns.length, 1);
+  await assert.rejects(planExists(f, batchId), { code: 'ENOENT' });
+});
+
+test('a refused watchdog stop fails closed without an orphan plan or batch journal', async t => {
+  const f = await fixture(t);
+  f.options.readProcessImage = async pid => pid === f.state.pid ? f.executable : undefined;
+  await prepare(f);
+  await utimes(f.engineLog, stale, stale);
+  f.state.refuseStop = true;
+  await assert.rejects(prepare(f, otherBatch),
+    error => error.code === 'gpu_control_host_unready' && error.retryable === true);
+  assert.deepEqual(f.stops, [f.state.pid]);
+  assert.equal(f.spawns.length, 1);
+  await assert.rejects(planExists(f, otherBatch), { code: 'ENOENT' });
+  await assert.rejects(readFile(join(f.batches, otherBatch + '.json')), { code: 'ENOENT' });
+});
+
+test('a host that stays stale after its one restart fails closed before any plan', async t => {
+  const f = await fixture(t);
+  f.options.readProcessImage = async pid => pid === f.state.pid ? f.executable : undefined;
+  f.options.startupDeadlineMs = 150;
+  await prepare(f);
+  await utimes(f.engineLog, stale, stale);
+  f.state.keepEngineStale = true;
+  await assert.rejects(prepare(f, otherBatch),
+    error => error.code === 'gpu_control_host_unready' && error.retryable === true);
+  assert.deepEqual(f.stops, [f.state.pid]);
+  assert.equal(f.spawns.length, 2);
+  await assert.rejects(planExists(f, otherBatch), { code: 'ENOENT' });
+  await assert.rejects(readFile(join(f.batches, otherBatch + '.json')), { code: 'ENOENT' });
 });

@@ -168,7 +168,40 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
     });
   }
 
+  // Read-only reconciliation of a saved admission whose owner can no longer run.
+  // The broker identity always comes from that admission, never from the caller.
+  async function reconcile(workflow) {
+    const state = workflow?.routeState;
+    if (!state || state.schema !== 1 || state.kind !== 'gpu' || state.batchId !== workflow?.workflowId ||
+      state.phase !== 'admission_pending' || !Array.isArray(workflow.files)) return null;
+    const candidates = workflow.files.filter(file => file?.status === 'recognizing');
+    if (candidates.length === 0) return null;
+    const route = { sessionId: state.sessionId, provider: state.provider, model: state.model };
+    if (typeof route.sessionId !== 'string' || !session.test(route.sessionId) ||
+      !Object.hasOwn(gpuRouteModels, route.provider) || gpuRouteModels[route.provider] !== route.model) return null;
+    const files = approvedFiles({ ...workflow, files: candidates });
+    ownedState(state, workflow, route, files);
+    const binding = { batchId: state.batchId, sessionId: state.sessionId, provider: state.provider,
+      model: state.model, expectedPlanDigest: state.planDigest };
+    let settlement;
+    try { settlement = await broker.status(binding); }
+    catch (cause) {
+      if (cause?.code !== 'gpu_admission_unconfirmed') throw cause;
+      // The broker has no record of this admission. A batch journal in the reviewed
+      // broker state is the only remaining proof the batch could own the host, so the
+      // admission stays open until it is gone. Only a complete absence is unconfirmed.
+      try { await readBrokerJournal(binding); }
+      catch (error) { if (error?.code === 'ENOENT') return { unconfirmed: true }; throw error; }
+      return null;
+    }
+    if (settlement === null) return null;
+    const journal = settlement.submitOutcome === 'not_sent' ? undefined : await readBrokerJournal(binding);
+    verifyTerminal(settlement, journal, state);
+    return { settlement };
+  }
+
   return {
+    reconcile,
     async recognize(workflow, save, context) {
       context?.signal?.throwIfAborted();
       const firstAttempt = workflow.routeState == null;
@@ -186,6 +219,10 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
             signal: context?.signal });
         } catch (cause) {
           if (cause?.name === 'AbortError') throw cause;
+          // A dedicated host that is alive but not ready was already stopped and restarted once.
+          // Keep the retryable code and the concrete reason so the caller can retry the batch.
+          if (cause?.code === 'gpu_control_host_unready')
+            throw Object.assign(error('gpu_control_host_unready', cause.message), { retryable: true });
           throw unavailable('A trusted dedicated CUDA ControlHost and broker plan are not available.');
         }
         state = {
@@ -203,10 +240,22 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
         batchId: state.batchId, sessionId: state.sessionId, provider: state.provider, model: state.model,
         expectedPlanDigest: state.planDigest, signal: context?.signal,
       };
+      // The first call starts the batch and waits for its terminal receipt, exactly
+      // like the continuous runs that always worked. The start never carries the
+      // MCP tool signal: the lease outlives the request, so a request end must not
+      // cancel it. Later calls, including after an OpenCode restart, reconcile the
+      // same saved admission by status and never start a second batch.
+      // A bridge batch is a walk-away run: it is never preemptible, so an orchestrator or child
+      // chat that arrives while the batch waits on the lease cannot cancel it.
+      const startBinding = { ...brokerBinding, preemptible: false, signal: undefined };
       let settlement;
       let journal;
       try {
-        settlement = firstAttempt ? await broker.run(brokerBinding) : await broker.status(brokerBinding);
+        settlement = firstAttempt ? await broker.run(startBinding) : await broker.status(brokerBinding);
+        // A first start that resolves without a receipt is an unconfirmed start, never a pending
+        // workflow: only a saved admission may be reconciled later by status.
+        if (firstAttempt && settlement == null)
+          throw unsettled('The GPU start returned without a terminal receipt.');
         // The installed batch client can return a terminal receipt without the dispatch outcome.
         if (firstAttempt && settlement?.cleanup?.notRequired === true && settlement.submitOutcome === undefined) {
           const terminal = await broker.status(brokerBinding);
@@ -214,22 +263,38 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
             throw unsettled('The original GPU lease outcome could not be confirmed.');
           settlement = terminal;
         }
-        if (settlement && settlement.submitOutcome !== 'not_sent') journal = await readBrokerJournal(brokerBinding);
+        if (settlement && settlement.submitOutcome !== 'not_sent')
+          journal = await readBrokerJournal(firstAttempt ? startBinding : brokerBinding);
       } catch (cause) {
         if (!firstAttempt && cause?.code === 'gpu_admission_unconfirmed') throw cause;
+        if (firstAttempt) {
+          // Keep the saved admission: the broker may already own a healthy lease.
+          // The same workflow status reconciles it, so the failure is recorded,
+          // never used to cancel the batch or to start another one.
+          const startFailure = {
+            code: typeof cause?.code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(cause.code)
+              ? cause.code : 'gpu_start_failed',
+            message: typeof cause?.message === 'string' ? cause.message.slice(0, 320) : 'The GPU start failed',
+          };
+          try { await save({ ...state, startFailure }); }
+          catch { /* the saved admission stays authoritative; status re-reads it */ }
+          throw unsettled('The GPU start did not confirm a terminal receipt. Keep the saved admission and inspect the same workflow status before retry.');
+        }
         throw unsettled('The original GPU batch could not be read back. Keep its saved admission and inspect it before retry.');
       }
-      if (!firstAttempt && settlement === null) return {
+      // Only a saved admission reconciled by status can still be pending, never a first start.
+      if (settlement === null) return {
         pending: true,
         error: {
           code: 'gpu_settlement_pending',
-          message: 'The original GPU batch has no terminal receipt yet. Check the same workflow status again.',
+          message: 'The original GPU batch has no terminal receipt yet. Check the same workflow status again.' +
+            (state.startFailure?.message ? ' The previous start reported: ' + state.startFailure.message : ''),
           retryable: true,
         },
       };
       verifyTerminal(settlement, journal, state);
       if (settlement.submitOutcome === 'not_sent') {
-        await save({ ...state, phase: 'settled', submitOutcome: settlement.submitOutcome,
+        await save({ ...state, phase: 'settled', startFailure: undefined, submitOutcome: settlement.submitOutcome,
           terminalLeaseId: settlement.leaseId, terminalFiles: [] });
         return {
           files: files.map(({ mediaPath }) => ({
@@ -282,7 +347,7 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       }
       // The worker runs approved sources in order. After verified interruption only the attested prefix is usable.
       for (const file of files.slice(settlement.files.length)) outcomes.push(unfinishedFile(file.mediaPath));
-      await save({ ...state, phase: 'settled', terminalFiles: settlement.files });
+      await save({ ...state, phase: 'settled', startFailure: undefined, terminalFiles: settlement.files });
       return { files: outcomes, cleanup: settlement.cleanup, restore: settlement.restore };
     },
 

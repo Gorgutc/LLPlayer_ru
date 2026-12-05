@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import os from 'node:os';
 import { isAbsolute, normalize, parse } from 'node:path';
 import { createTranslationPage, resolveTranslationPage } from './translation-pages.mjs';
 import { editReview, prepareReview, requireBoundedReviewText, requireLanguageReview, reviewPage, validateApprovedReview } from './review.mjs';
@@ -8,6 +9,13 @@ const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[
 const sourceHash = /^[0-9a-f]{64}$/i;
 const normalPageSize = 16;
 const maxPageBytes = 12_000;
+// Identifies this process instance across reboots and restarts. Claims written by
+// another boot or a dead/foreign process are unreachable and may be recovered.
+const defaultIdentity = Object.freeze({
+  bootId: 'boot-' + Math.floor(Date.now() / 1000 - os.uptime()).toString(36),
+  processStartedAt: Math.round(Date.now() - process.uptime() * 1000),
+  ownerPid: process.pid,
+});
 
 function requireValue(condition, message) {
   if (!condition) throw Error(message);
@@ -34,6 +42,10 @@ function localAbsolutePath(path) {
 function keyPath(file) {
   const path = normalize(file);
   return process.platform === 'win32' ? path.toLowerCase() : path;
+}
+
+function mediaClaimKey(mediaPath) {
+  return 'media-' + createHash('sha256').update(keyPath(mediaPath)).digest('hex').slice(0, 58);
 }
 
 function holdsMedia(workflow, file) {
@@ -110,6 +122,7 @@ function summary(workflow) {
 export function createBridgeController({
   store, routes, inspectMedia, publish, verifySource, verifyExportReceipt, checkMissingOutput,
   publishReviewed = publishReviewedSrt, finishReviewed = finishReviewedSrt, verifyPublished = verifyPublishedSrt,
+  identity = defaultIdentity,
 }) {
   let legacyMedia;
 
@@ -139,6 +152,12 @@ export function createBridgeController({
   function reviewFor(file) {
     return file.review ?? (file.status === 'completed' && file.output &&
       prepareReview(file.draft, file.accepted, [file.draftId, file.output.sha256]));
+  }
+
+  function needsMediaRecovery(workflow) {
+    return Boolean(workflow && !workflow.recognized && workflow.status === 'blocked' &&
+      workflow.error?.code === 'media_workflow_active' && workflow.files.length > 0 &&
+      workflow.files.every(file => file.status === 'recognizing'));
   }
 
   async function inWorkflow(workflowId, run, context) {
@@ -171,43 +190,181 @@ export function createBridgeController({
     return legacyMedia;
   }
 
-  async function claimMedia(workflow, files, prepare) {
-    const sources = new Map(files.map(file => {
-      const path = keyPath(file.mediaPath);
-      return ['media-' + createHash('sha256').update(path).digest('hex').slice(0, 58), path];
-    }));
+  function holderFile(holder, path) {
+    return holder?.files?.find(file => typeof file.mediaPath === 'string' && keyPath(file.mediaPath) === path);
+  }
+
+  function claimOwner(sessionId) {
+    return { bootId: identity.bootId, processStartedAt: identity.processStartedAt,
+      ownerPid: identity.ownerPid, sessionId, claimedAt: new Date().toISOString() };
+  }
+
+  // 'alive' keeps the current conflict; 'dead' and 'unknown' (legacy claims without
+  // liveness metadata) are eligible for the stale-claim policy below.
+  function ownerLiveness(record) {
+    const owner = record?.owner;
+    if (!owner || typeof owner.bootId !== 'string' || !Number.isInteger(owner.ownerPid)) return 'unknown';
+    if (owner.bootId !== identity.bootId) return 'dead';
+    if (owner.ownerPid === identity.ownerPid) {
+      return owner.processStartedAt === identity.processStartedAt ? 'alive' : 'dead';
+    }
+    try { process.kill(owner.ownerPid, 0); }
+    catch (error) { if (error.code === 'ESRCH') return 'dead'; }
+    return 'alive';
+  }
+
+  function draftBearing(file) {
+    return Boolean(file?.draftId && file?.draft && Array.isArray(file.draft.sourceCues) &&
+      Number.isInteger(file.draft.totalCount) && file.draft.totalCount > 0 &&
+      file.draft.totalCount === file.draft.sourceCues.length);
+  }
+
+  // Same policy for claim-time conflicts and startup cleanup.
+  function stalePolicy(holder, file) {
+    if (!holder || !file || !holdsMedia(holder, file)) return 'release';
+    if (holder.recognized && draftBearing(file) &&
+      (file.status === 'awaitingTranslation' || file.status === 'awaitingReview')) return 'adopt';
+    // Real GPU/CPU work still owns its source. Unknown pending recognition also keeps it.
+    if (file.status === 'recognizing') return 'keep';
+    return 'release';
+  }
+
+  // Transfers the existing draft-bearing workflow to the current session without
+  // touching its draft, revision, cue count or route state.
+  async function adoptHolder(holderId, path, context) {
+    const result = await store.withLock(holderId, async ({ read, write }) => {
+      const holder = await read();
+      if (holder?.workflowId !== holderId) return { release: true };
+      const file = holderFile(holder, path);
+      if (!file || !holdsMedia(holder, file)) return { release: true };
+      if (!(holder.recognized && draftBearing(file) &&
+        (file.status === 'awaitingTranslation' || file.status === 'awaitingReview'))) return { keep: true };
+      if (holder.sessionId !== context.sessionID) {
+        holder.adoptedFromSessionId = holder.sessionId;
+        holder.sessionId = context.sessionID;
+        holder.adoptedAt = new Date().toISOString();
+      }
+      await write(holder);
+      return { holder };
+    });
+    return result?.busy ? { keep: true } : result;
+  }
+
+  // A saved GPU admission may already be terminal in the broker while its journal
+  // still says "recognizing". Reconcile the exact recorded owner read-only; never
+  // use the caller session. A terminal batch releases the claim for a separate retry.
+  // If the recorded owner is gone and the broker holds neither a record nor a batch
+  // journal for the admission, no GPU work can own the source: the draft is kept,
+  // the source becomes actionable and the claim is released below.
+  async function reconcileHolder(workflowId, matches, record = null) {
+    const route = routes?.gpu;
+    if (typeof route?.reconcile !== 'function') return null;
+    const result = await store.withLock(workflowId, async ({ read, write }) => {
+      const holder = await read();
+      if (holder?.workflowId !== workflowId || holder.compute !== 'gpu' || holder.recognized ||
+        holder.routeState?.phase !== 'admission_pending') return null;
+      const file = holder?.files?.find(item => typeof item.mediaPath === 'string' && matches(item));
+      if (!file || !holdsMedia(holder, file)) return holder;
+      let reconciled;
+      try { reconciled = await route.reconcile(holder); }
+      catch { return null; }
+      if (!reconciled?.settlement && !(reconciled?.unconfirmed === true && record &&
+        ownerLiveness(record) !== 'alive' && file.status === 'recognizing')) return null;
+      const abandoned = !reconciled?.settlement;
+      for (const item of holder.files) {
+        if (item.status !== 'recognizing') continue;
+        item.status = 'needsReview';
+        item.error = abandoned ? {
+          code: 'gpu_admission_unconfirmed',
+          message: 'The GPU admission has no broker record or batch journal. The saved draft is kept; retry this source separately.',
+          retryable: true,
+        } : {
+          code: 'gpu_recognition_not_completed',
+          message: 'The GPU batch ended before recognition finished for this source. Retry this source separately.',
+          retryable: true,
+        };
+      }
+      holder.recognized = true;
+      holder.routeState = { ...holder.routeState, phase: 'settled',
+        terminalFiles: reconciled?.settlement?.files ?? [] };
+      holder.error = undefined;
+      holder.status = summary(holder).status;
+      await write(holder);
+      return holder;
+    });
+    return result?.busy ? null : result;
+  }
+
+  async function claimMedia(workflow, files, prepare, context, { adopt = true } = {}) {
+    const sources = new Map(files.map(file => [mediaClaimKey(file.mediaPath), keyPath(file.mediaPath)]));
+    let adopted = null;
     const result = await store.withLocks([...sources.keys()], async locked => {
-      const required = new Map();
+      const desired = new Map();
       for (const [key, path] of sources) {
         const record = locked.get(key);
         const previous = await record.read();
-        if (previous?.workflowId === workflow.workflowId) continue;
+        if (previous?.workflowId === workflow.workflowId) {
+          desired.set(path, { record, workflowId: workflow.workflowId, ownerSessionId: workflow.sessionId });
+          continue;
+        }
         if (previous) {
           if (!idPattern.test(previous.workflowId ?? '')) throw mediaConflict();
-          const holder = await store.read(previous.workflowId);
-          const file = holder?.files?.find(file => typeof file.mediaPath === 'string' && keyPath(file.mediaPath) === path);
-          if (holder?.workflowId !== previous.workflowId || !file || holdsMedia(holder, file)) throw mediaConflict();
+          let holder = await store.read(previous.workflowId);
+          let file = holderFile(holder, path);
+          if (holder?.workflowId !== previous.workflowId || !file || holdsMedia(holder, file)) {
+            holder = await reconcileHolder(previous.workflowId,
+              item => keyPath(item.mediaPath) === path, previous) ?? holder;
+            file = holderFile(holder, path);
+          }
+          if (holder?.workflowId === previous.workflowId && file && holdsMedia(holder, file)) {
+            const liveness = ownerLiveness(previous);
+            // Re-entering with the same session after adoption is idempotent.
+            const sameSession = previous.owner?.sessionId === context?.sessionID;
+            if (liveness === 'alive' && !sameSession) throw mediaConflict();
+            const policy = stalePolicy(holder, file);
+            if (policy === 'keep') throw mediaConflict();
+            if (policy === 'adopt') {
+              // One media file transfers as one workflow. Mixed batches stay a manual conflict.
+              if (!adopt || sources.size !== 1) throw mediaConflict();
+              const adoption = await adoptHolder(previous.workflowId, path, context);
+              if (adoption?.holder) {
+                adopted = adoption.holder;
+                desired.set(path, { record, workflowId: adoption.holder.workflowId, ownerSessionId: context.sessionID });
+                continue;
+              }
+              if (adoption?.keep) throw mediaConflict();
+              // The holder no longer holds it: take the released claim below.
+            }
+          }
         }
-        required.set(path, record);
+        desired.set(path, { record, workflowId: workflow.workflowId, ownerSessionId: workflow.sessionId });
       }
 
       // Older drafts had no media claim. Match the exact path in their journals before a new owner takes it.
-      if (required.size) {
+      if (desired.size) {
         const legacy = await legacyMediaIndex();
-        for (const path of required.keys()) {
+        for (const [path, entry] of desired) {
+          if (entry.workflowId !== workflow.workflowId) continue;
           for (const id of legacy.get(path) ?? []) {
             if (id === workflow.workflowId) continue;
-            const previous = await store.read(id);
-            if (previous?.files?.some(file =>
-              typeof file.mediaPath === 'string' && keyPath(file.mediaPath) === path && holdsMedia(previous, file)))
-              throw mediaConflict();
+            let previous = await store.read(id);
+            const held = () => previous?.files?.some(file =>
+              typeof file.mediaPath === 'string' && keyPath(file.mediaPath) === path && holdsMedia(previous, file));
+            if (held()) previous = await reconcileHolder(id,
+              item => keyPath(item.mediaPath) === path) ?? previous;
+            if (held()) throw mediaConflict();
           }
         }
       }
-      for (const record of required.values()) await record.write({ workflowId: workflow.workflowId });
-      await prepare();
+      for (const entry of desired.values()) {
+        await entry.record.write({ workflowId: entry.workflowId, owner: claimOwner(entry.ownerSessionId) });
+      }
+      if (adopted) return { adopted };
+      if (prepare) await prepare();
+      return null;
     });
     if (result?.busy) throw mediaConflict();
+    return result?.adopted ?? null;
   }
 
   async function verifiedStatus(workflow) {
@@ -226,7 +383,7 @@ export function createBridgeController({
     return summary({ ...workflow, files });
   }
 
-  async function beginOrRestore(workflow, write, context) {
+  async function beginOrRestore(workflow, read, write, context) {
     const route = routes[workflow.compute];
     if (!route) {
       workflow.status = 'blocked';
@@ -241,16 +398,28 @@ export function createBridgeController({
       } else {
         let routeContext = context;
         try {
-          await claimMedia(workflow, candidates, async () => {
+          const adopted = await claimMedia(workflow, candidates, async () => {
             workflow.status = 'recognizing';
             await write(workflow);
-          });
+          }, context);
+          if (adopted) return adopted;
         } catch (error) {
           if (error.code !== 'media_workflow_active' || !canReadLegacyRecognition(workflow)) throw error;
           // Both pre-upgrade owners may already have work. Read their saved bindings but forbid any fresh admission.
           routeContext = { ...context, async verifyRequestedModel() { throw mediaConflict(); } };
         }
         const result = await route.recognize({ ...workflow, files: candidates }, async state => {
+          if (state?.startFailure) {
+            // A detached start failure never rewrites a newer or settled admission.
+            const current = await read();
+            if (current?.workflowId === workflow.workflowId && current.routeState?.phase === 'admission_pending' &&
+              current.routeState.batchId === state.batchId && !current.routeState.startFailure) {
+              current.routeState = { ...current.routeState, startFailure: state.startFailure };
+              workflow.routeState = current.routeState;
+              await write(current);
+            }
+            return;
+          }
           workflow.routeState = state;
           await write(workflow);
         }, routeContext);
@@ -413,7 +582,13 @@ export function createBridgeController({
       const workflowId = makeWorkflowId(sessionId, compute, mediaPaths, purpose, detectAsrOmissions);
       return inWorkflow(workflowId, async ({ read, write }) => {
         const saved = await read();
-        if (saved) return verifiedStatus(owned(saved, workflowId, context));
+        if (saved) {
+          const existing = owned(saved, workflowId, context);
+          // A previous attempt may have been blocked only by a claim from a dead session.
+          if (!needsMediaRecovery(existing)) return verifiedStatus(existing);
+          const adopted = await beginOrRestore(existing, read, write, context);
+          return verifiedStatus(adopted ?? existing);
+        }
         const files = [];
         for (const mediaPath of mediaPaths) {
           try {
@@ -428,8 +603,20 @@ export function createBridgeController({
         }
         const workflow = { workflowId, sessionId, compute, targetLanguage, purpose, detectAsrOmissions, files,
           status: 'recognizing', recognized: false, routeState: null, mediaClaimVersion: 1, tokenKey: randomBytes(32).toString('hex') };
+        // Resolve every claim before persisting a new workflow. An adoptable stale claim
+        // returns the existing workflow instead of a competing one.
+        try {
+          const adopted = await claimMedia(workflow, files.filter(file => file.status === 'recognizing'), null, context);
+          if (adopted) return verifiedStatus(adopted);
+        } catch (error) {
+          if (error.code !== 'media_workflow_active') throw error;
+          workflow.status = 'blocked';
+          workflow.error = reason(error, 'media_workflow_active');
+          await write(workflow);
+          return verifiedStatus(workflow);
+        }
         await write(workflow);
-        await beginOrRestore(workflow, write, context);
+        await beginOrRestore(workflow, read, write, context);
         return verifiedStatus(workflow);
       });
     },
@@ -437,7 +624,7 @@ export function createBridgeController({
     async status({ workflowId }, context) {
       return inWorkflow(workflowId, async ({ read, write }) => {
         const workflow = owned(await read(), workflowId, context);
-        if (!workflow.recognized) await beginOrRestore(workflow, write, context);
+        if (!workflow.recognized) await beginOrRestore(workflow, read, write, context);
         for (const file of workflow.files) {
           if (file.status === 'publishing') await publishFile(workflow, file, write, context);
         }
@@ -543,7 +730,7 @@ export function createBridgeController({
           Object.assign(file, { status: 'awaitingReview', review: next, error: undefined });
           await write(workflow);
         }
-        if (file.status === 'completed') await claimMedia(workflow, [file], saveReview);
+        if (file.status === 'completed') await claimMedia(workflow, [file], saveReview, context, { adopt: false });
         else await saveReview();
         return verifiedStatus(workflow);
       }, context);
@@ -551,6 +738,25 @@ export function createBridgeController({
 
     confirm: (input, context) => approveReview(input, context, false),
     correct: (input, context) => approveReview(input, context, true),
+
+    // Startup cleanup: release claims left by another boot or a dead process.
+    // Draft-bearing awaitingTranslation/awaitingReview workflows are never deleted;
+    // they stay claimed until a new session adopts them through the start path.
+    async recoverClaims() {
+      if (typeof store.claimKeys !== 'function') return;
+      for (const key of await store.claimKeys()) {
+        await store.withLock(key, async ({ read }) => {
+          const record = await read();
+          if (!record || !idPattern.test(record.workflowId ?? '')) return;
+          if (ownerLiveness(record) === 'alive') return;
+          const holder = await reconcileHolder(record.workflowId,
+            item => mediaClaimKey(item.mediaPath) === key, record) ?? await store.read(record.workflowId);
+          const file = holder?.files?.find(item =>
+            typeof item.mediaPath === 'string' && mediaClaimKey(item.mediaPath) === key);
+          if (stalePolicy(holder, file) === 'release') await store.remove(key);
+        });
+      }
+    },
 
     async hold({ workflowId, draftId, reason: description }, context) {
       requireValue(typeof description === 'string' && description.trim().length > 0 && description.length <= 400,

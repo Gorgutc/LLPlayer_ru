@@ -211,6 +211,9 @@ export async function loadRuntime(nativeProjectDirectory) {
       },
     }),
   });
-  return createBridgeController({ store, routes: { cpu, gpu }, ...media, publish: publishTranslation,
+  const controller = createBridgeController({ store, routes: { cpu, gpu }, ...media, publish: publishTranslation,
     verifyExportReceipt, checkMissingOutput });
+  // Startup cleanup of media claims left by a previous boot or a dead process.
+  await controller.recoverClaims().catch(() => {});
+  return controller;
 }
