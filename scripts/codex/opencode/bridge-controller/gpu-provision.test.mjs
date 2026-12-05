@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, realpath, rm, unlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -13,6 +13,7 @@ const otherBatch = '7aaabbed-cdef-4abc-8aba-aabbccdd0001';
 const requestId = '7aaabbed-cdef-4abc-8aba-aabbccdd0002';
 const instanceId = '7aaabbed-cdef-4abc-8aba-aabbccdd0003';
 const otherInstance = '7aaabbed-cdef-4abc-8aba-aabbccdd0004';
+const thirdBatch = '7aaabbed-cdef-4abc-8aba-aabbccdd0005';
 const owner = 'LLPlayer.Avalonia.DesktopTest';
 const stale = new Date('2020-01-01T00:00:00.000Z');
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -88,6 +89,7 @@ async function fixture(testContext) {
     settingsFile, desktopPointer, registryDir, withLock, startupAttempts: 2, startupTickMs: 1, wait: async () => {},
     readinessAttempts: 1, stopAttempts: 2, stopTickMs: 1,
     readBoot: async () => undefined,
+    readProcessStart: async () => undefined,
     async launch(worker) {
       spawns.push(worker);
       state.active = true;
@@ -206,7 +208,7 @@ test('the pinned lane recovers when the recorded PID has been reused by an unrel
   assert.equal(f.spawns.length, 2);
 });
 
-test('a reused PID never authorizes replacement of a foreign discovery descriptor', async t => {
+test('a foreign live descriptor is never adopted or replaced', async t => {
   const f = await fixture(t);
   await pinRelocatedWorker(f);
   const earlier = await prepare(f);
@@ -215,7 +217,7 @@ test('a reused PID never authorizes replacement of a foreign discovery descripto
   f.state.reusedPid = earlier.binding.processId;
   f.state.pid++;
   f.state.instanceId = otherInstance;
-  await writeJson(f.discovery, f.binding());
+  await writeJson(f.discovery, { ...f.binding(), configDirectory: join(f.stateRoot, 'foreign-config') });
   f.options.readProcessImage = async () => join(f.stateRoot, 'unrelated-process.exe');
   const foreign = await readFile(f.discovery);
   await assert.rejects(prepare(f, otherBatch), /identity.*changed|inspect the owner/i);
@@ -488,4 +490,126 @@ test('a host that stays stale after its one restart fails closed before any plan
   assert.equal(f.spawns.length, 2);
   await assert.rejects(planExists(f, otherBatch), { code: 'ENOENT' });
   await assert.rejects(readFile(join(f.batches, otherBatch + '.json')), { code: 'ENOENT' });
+});
+
+const registryOf = f => join(f.registryDir, 'dedicated-gpu-worker.json');
+const profileDigestOf = async f => sha(JSON.stringify(JSON.parse(await readFile(f.recognition, 'utf8'))));
+
+// A registry written before a reboot or a relocated state root still names the old host. The live
+// descriptor is the only current truth: adopt it instead of a dead PID or a second launch.
+async function staleRegistry(f, overrides = {}) {
+  const retiredState = join(f.stateRoot, 'retired-worker', 'BrokerWorkerState');
+  return {
+    schema: 1, phase: 'ready', launchId: '7aaabbed-cdef-4abc-8aba-aabbccdd0006',
+    configDirectory: join(dirname(retiredState), 'retired-config'),
+    stateDirectory: retiredState,
+    profileDigest: await profileDigestOf(f), binarySha256: 'b'.repeat(64),
+    processId: 23596, instanceId: otherInstance, ...overrides,
+  };
+}
+
+test('a stale reboot registry rebinds to the live idle host without a restart', async t => {
+  const f = await fixture(t);
+  const first = await prepare(f);
+  const registry = registryOf(f);
+  const startedAt = '2026-12-05T12:47:05.0516772Z';
+  f.options.readProcessStart = async () => startedAt;
+  await writeJson(registry, await staleRegistry(f));
+  // The adopted host still carries the engine log from the previous boot.
+  await utimes(f.engineLog, stale, stale);
+
+  const second = await prepare(f, otherBatch);
+  assert.equal(f.spawns.length, 1);
+  assert.deepEqual(f.stops, []);
+  assert.equal(second.binding.processId, first.binding.processId);
+  assert.equal(second.binding.instanceId, instanceId);
+  const rebound = JSON.parse(await readFile(registry, 'utf8'));
+  assert.equal(rebound.phase, 'ready');
+  assert.equal(rebound.processId, f.state.pid);
+  assert.equal(rebound.instanceId, instanceId);
+  assert.equal(rebound.configDirectory, f.configDirectory);
+  assert.equal(rebound.stateDirectory, f.stateDirectory);
+  assert.equal(rebound.address, 'http://127.0.0.1:12321');
+  assert.equal(rebound.binarySha256, 'b'.repeat(64));
+  assert.equal(rebound.profileDigest, await profileDigestOf(f));
+  assert.equal(rebound.processStartedAt, startedAt);
+  assert.equal(typeof rebound.adoptedAt, 'string');
+  assert.ok(Number.isFinite(Date.parse(rebound.adoptedAt)));
+  assert.ok(await planExists(f, otherBatch));
+
+  // The adopted host stays adopted: its never-rewritten engine log no longer forces a watchdog stop.
+  const third = await prepare(f, thirdBatch);
+  assert.equal(f.spawns.length, 1);
+  assert.deepEqual(f.stops, []);
+  assert.equal(third.binding.instanceId, instanceId);
+  assert.ok(await planExists(f, thirdBatch));
+});
+
+test('an old registry without a recorded instance or build is rebound from the live host', async t => {
+  const f = await fixture(t);
+  const first = await prepare(f);
+  const registry = registryOf(f);
+  const legacy = await staleRegistry(f, { configDirectory: f.configDirectory, stateDirectory: f.stateDirectory,
+    processId: f.state.pid, instanceId: undefined, binarySha256: undefined, profileDigest: undefined });
+  await writeJson(registry, legacy);
+  f.options.readProcessImage = async () => f.executable;
+  const next = await prepare(f, otherBatch);
+  assert.equal(f.spawns.length, 1);
+  assert.equal(next.binding.processId, first.binding.processId);
+  assert.equal(next.binding.instanceId, instanceId);
+  const rebound = JSON.parse(await readFile(registry, 'utf8'));
+  assert.equal(rebound.binarySha256, sha('broker-only worker executable'));
+  assert.equal(rebound.instanceId, instanceId);
+});
+
+test('a matching live registry is never rewritten', async t => {
+  const f = await fixture(t);
+  await prepare(f);
+  const registry = registryOf(f);
+  const before = await readFile(registry);
+  const beforeStat = await stat(registry);
+  const next = await prepare(f, otherBatch);
+  assert.deepEqual(await readFile(registry), before);
+  assert.equal((await stat(registry)).mtimeMs, beforeStat.mtimeMs);
+  assert.equal(next.binding.instanceId, instanceId);
+  assert.equal(f.spawns.length, 1);
+  assert.deepEqual(f.stops, []);
+});
+
+test('a dead host with no live discovery takes exactly one bounded restart', async t => {
+  const f = await fixture(t);
+  await prepare(f);
+  f.state.active = false;
+  await unlink(f.discovery);
+  f.state.pid += 1;
+  f.state.instanceId = otherInstance;
+  const next = await prepare(f, otherBatch);
+  assert.equal(f.spawns.length, 2);
+  assert.deepEqual(f.stops, []);
+  assert.equal(next.binding.instanceId, otherInstance);
+  const registry = JSON.parse(await readFile(registryOf(f), 'utf8'));
+  assert.equal(registry.phase, 'ready');
+  assert.equal(registry.processId, f.state.pid);
+  assert.equal(registry.instanceId, otherInstance);
+  assert.equal(registry.adoptedAt, undefined);
+  assert.ok(await planExists(f, otherBatch));
+});
+
+test('a live host that is busy fails closed after a stale registry without a kill or plan', async t => {
+  const f = await fixture(t);
+  await prepare(f);
+  const registry = registryOf(f);
+  await writeJson(registry, await staleRegistry(f));
+  const before = await readFile(registry);
+  const source = await readFile(f.files[0].mediaPath);
+  f.state.jobs = [{ status: 'running' }];
+  await assert.rejects(prepare(f, otherBatch),
+    error => error.code === 'gpu_control_host_unready' && error.retryable === true);
+  assert.deepEqual(f.stops, []);
+  assert.equal(f.spawns.length, 1);
+  assert.deepEqual(await readFile(registry), before);
+  assert.ok(await planExists(f, batchId));
+  await assert.rejects(planExists(f, otherBatch), { code: 'ENOENT' });
+  await assert.rejects(readFile(join(f.batches, otherBatch + '.json')), { code: 'ENOENT' });
+  assert.deepEqual(await readFile(f.files[0].mediaPath), source);
 });
