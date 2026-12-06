@@ -1,0 +1,180 @@
+name: PR 230 CI diagnostic
+
+on:
+  push:
+    branches: [ "codex/pr230-ci-diagnostic-20261206" ]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: PR 230 ${{ matrix.mode }} test
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: full
+            filter: ''
+          - mode: filtered
+            filter: 'FullyQualifiedName~RecognitionResourceAdmissionTests.Direct_Core_operation_owns_resource_lease_for_entire_blocking_backend_call|FullyQualifiedName~RecognitionResourceAdmissionTests.Media_replacement_cancels_ocr_and_releases_its_resource_lease|FullyQualifiedName~RecognitionResourceAdmissionTests.Queued_start_rechecks_resource_admission_after_preceding_player_work|FullyQualifiedName~ControlWordOperationTests.Anki_notes_are_not_retried_after_an_unconfirmed_response_without_acknowledgement|FullyQualifiedName~ControlJobLifecycleTests.Restart_requires_explicit_resumption_and_checks_saved_source_identity'
+
+    steps:
+    - name: Checkout exact source
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      with:
+        ref: 017dea8bdd77b25141c972ed6a9343f03f4157e9
+        persist-credentials: false
+
+    - name: Verify exact source commit and tree
+      shell: pwsh
+      run: |
+        $expectedHead = '017dea8bdd77b25141c972ed6a9343f03f4157e9'
+        $expectedTree = 'c60560fef4fc01af435b15c916c915f87b6b4e1e'
+        $head = (git rev-parse HEAD).Trim()
+        if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD failed.' }
+        $tree = (git rev-parse 'HEAD^{tree}').Trim()
+        if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD^{tree} failed.' }
+        if ($head -ne $expectedHead) { throw "Unexpected HEAD '$head'." }
+        if ($tree -ne $expectedTree) { throw "Unexpected tree '$tree'." }
+        "HEAD=$head"
+        "TREE=$tree"
+
+    - name: Pin SDK beside workspace
+      if: runner.environment == 'github-hosted'
+      shell: pwsh
+      env:
+        PR230_WORKSPACE: ${{ github.workspace }}
+      run: |
+        $path = Join-Path (Split-Path -Parent $env:PR230_WORKSPACE) 'global.json'
+        $expected = @'
+        {
+          "sdk": {
+            "version": "10.0.404",
+            "rollForward": "disable",
+            "allowPrerelease": false
+          }
+        }
+        '@
+        $expected = $expected.Trim() -replace "`r`n", "`n"
+        if (Test-Path -LiteralPath $path) {
+          $actual = Get-Content -Raw -LiteralPath $path
+          if ($null -eq $actual) { $actual = '' }
+          $actual = $actual.Trim() -replace "`r`n", "`n"
+          if ($actual -ne $expected) {
+            throw "Existing global.json at '$path' does not match the required SDK pin."
+          }
+          "global.json already pinned at $path"
+        }
+        else {
+          Set-Content -LiteralPath $path -Value $expected -Encoding utf8
+          if (-not (Test-Path -LiteralPath $path)) { throw "Failed to create '$path'." }
+          "global.json written at $path"
+        }
+
+    - name: Setup .NET SDK 10.0.404
+      uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+      with:
+        dotnet-version: "10.0.404"
+
+    - name: Guard actual SDK version
+      shell: pwsh
+      run: |
+        $actual = (dotnet --version).Trim()
+        if ($LASTEXITCODE -ne 0) { throw 'dotnet --version failed.' }
+        if ($actual -ne '10.0.404') { throw "Expected SDK 10.0.404, got '$actual'." }
+        "dotnet --version = $actual"
+
+    - name: Verify fast repository gates
+      run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\codex\verify-fast.ps1
+
+    - name: Restore dependencies
+      run: dotnet restore -warnaserror
+
+    - name: Build App
+      run: dotnet build --no-restore -warnaserror .\LLPlayer
+
+    - name: Build Plugin (YoutubeDL)
+      run: dotnet build --no-restore -warnaserror .\Plugins\YoutubeDL
+
+    - name: Test
+      shell: pwsh
+      env:
+        PR230_MODE: ${{ matrix.mode }}
+        PR230_FILTER: ${{ matrix.filter }}
+        PR230_RESULTS: ${{ runner.temp }}/pr230-ci-${{ matrix.mode }}
+      run: |
+        New-Item -ItemType Directory -Force -Path $env:PR230_RESULTS | Out-Null
+        $testArgs = @(
+          'test',
+          '--no-restore',
+          '-warnaserror',
+          '.\FlyleafLibTests',
+          '--logger', "trx;LogFileName=pr230-ci-$env:PR230_MODE.trx",
+          '--results-directory', $env:PR230_RESULTS
+        )
+        if ($env:PR230_FILTER) { $testArgs += @('--filter', $env:PR230_FILTER) }
+        $PSNativeCommandUseErrorActionPreference = $false
+        dotnet @testArgs
+        $code = $LASTEXITCODE
+        "PR230_TEST_EXIT_CODE=$code" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        exit $code
+
+    - name: Record whitelisted environment
+      if: always()
+      shell: pwsh
+      env:
+        PR230_MODE: ${{ matrix.mode }}
+        PR230_RESULTS: ${{ runner.temp }}/pr230-ci-${{ matrix.mode }}
+      run: |
+        New-Item -ItemType Directory -Force -Path $env:PR230_RESULTS | Out-Null
+        $sdk = $null
+        try {
+          $sdkText = [string](dotnet --version)
+          if ($LASTEXITCODE -eq 0) {
+            $sdkText = $sdkText.Trim()
+            if ($sdkText) { $sdk = $sdkText }
+          }
+        }
+        catch { }
+        $head = $null
+        $headText = [string](git rev-parse HEAD)
+        if ($LASTEXITCODE -eq 0) {
+          $headText = $headText.Trim()
+          if ($headText -match '^[0-9a-f]{40}$') { $head = $headText }
+        }
+        $tree = $null
+        $treeText = [string](git rev-parse 'HEAD^{tree}')
+        if ($LASTEXITCODE -eq 0) {
+          $treeText = $treeText.Trim()
+          if ($treeText -match '^[0-9a-f]{40}$') { $tree = $treeText }
+        }
+        $testExit = $null
+        if ($env:PR230_TEST_EXIT_CODE) { $testExit = [int]$env:PR230_TEST_EXIT_CODE }
+        $record = [ordered]@{
+          mode = $env:PR230_MODE
+          commit = $head
+          tree = $tree
+          image_os = $env:ImageOS
+          image_version = $env:ImageVersion
+          os_version = [System.Environment]::OSVersion.VersionString
+          cpu = $env:PROCESSOR_IDENTIFIER
+          pwsh = $PSVersionTable.PSVersion.ToString()
+          dotnet_version = $sdk
+          test_exit_code = $testExit
+        }
+        $record | ConvertTo-Json | Set-Content -Path (Join-Path $env:PR230_RESULTS 'environment.json') -Encoding utf8
+        Get-Content -Path (Join-Path $env:PR230_RESULTS 'environment.json')
+
+    - name: Upload TRX and environment record
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: pr230-ci-${{ matrix.mode }}
+        path: |
+          ${{ runner.temp }}/pr230-ci-${{ matrix.mode }}/*.trx
+          ${{ runner.temp }}/pr230-ci-${{ matrix.mode }}/environment.json
+        if-no-files-found: error
+        retention-days: 7
