@@ -11,6 +11,7 @@ import { createGpuRoute, createGpuDraftConnector } from './gpu-route.mjs';
 import { createGpuProvision } from './gpu-provision.mjs';
 import { createWorkflowStore } from './journal.mjs';
 import { publishTranslation } from './publish.mjs';
+import { publishSourceSrt } from './review-publication.mjs';
 
 const execute = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -29,6 +30,65 @@ function samePath(left, right) {
 
 async function json(path) {
   return JSON.parse((await readFile(path, 'utf8')).replace(/^\uFEFF/, ''));
+}
+
+// The caller supplies only the ID, never a path or an assertion about what Whisper heard.
+export function createProbeReader(stateDirectory) {
+  return async (file, id, startMs, endMs, purpose = 'final') => {
+    requireValue(typeof id === 'string' && uuid.test(id), 'Use the local CPU receipt UUID.');
+    requireValue(Number.isSafeInteger(startMs) && Number.isSafeInteger(endMs) && startMs >= 0 && endMs > startMs,
+      'Invalid speech interval in milliseconds.');
+    const folder = join(stateDirectory, 'asr-recheck', id);
+    const bytes = async name => {
+      const path = join(folder, name);
+      requireValue(samePath(path, await realpath(path)), 'Invalid CPU receipt path.');
+      const info = await stat(path);
+      requireValue(info.isFile() && info.size <= 4 * 1024 * 1024, 'Invalid CPU receipt size.');
+      return readFile(path);
+    };
+    const receipt = JSON.parse(await bytes('receipt.json'));
+    requireValue((receipt.purpose ?? 'final') === purpose, 'CPU receipt purpose does not match this workflow.');
+    const { windowStartSeconds: from, windowEndSeconds: to, nativeArgs: args } = receipt;
+    requireValue(receipt.kind === 'recognition-candidate' && (receipt.receiptId ?? id) === id &&
+      samePath(folder, receipt.outputDirectory) && samePath(file.mediaPath, receipt.mediaPath) &&
+      receipt.sourceSha256 === file.sourceRevision && receipt.streamIndex === file.streamIndex &&
+      Array.isArray(args) && args.includes('--device') && args[args.indexOf('--device')+1] === 'cpu' &&
+      args.includes('--initial_prompt') && args[args.indexOf('--initial_prompt')+1] === 'None',
+    'CPU receipt source, track or recognition settings do not match.');
+    requireValue(Number.isFinite(from) && Number.isFinite(to) && from >= 0 && to > from && to - from <= 120 &&
+      Math.round(from*1000) <= startMs && Math.round(to*1000) >= endMs, 'CPU window must cover the entire interval.');
+    const raw = await bytes('window.json');
+    const sha256 = createHash('sha256').update(raw).digest('hex');
+    requireValue(sha256 === receipt.rawJsonSha256, 'Recognition result hash changed.');
+    const {segments} = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''));
+    requireValue(Array.isArray(segments), 'Missing CPU segments.');
+    const intervals = [], words = [];
+    let missing = false;
+    function record(part, timed) {
+      requireValue(Number.isFinite(part?.start) && Number.isFinite(part.end) && part.start >= 0 &&
+        part.end >= part.start && part.end <= to-from+0.25, 'Invalid CPU timestamps.');
+      const start = Math.round((from+part.start)*1000), end = Math.round((from+part.end)*1000);
+      requireValue(end > start, 'Invalid CPU timestamp duration.');
+      const a = Math.max(startMs,start), b = Math.min(endMs,end);
+      if (b <= a) return;
+      // Even the tail of a word rules out silence. Only its original midpoint assigns the word.
+      intervals.push([a,b]);
+      if (!timed) { missing = true; return; }
+      const text = typeof part.word === 'string' && part.word.trim();
+      requireValue(text && text.length <= 180 && !text.includes('\0'), 'Invalid CPU word.');
+      const mid = (start + end) / 2;
+      if (mid >= startMs && mid < endMs) words.push({startMs:a,endMs:b,text});
+    }
+    for (const segment of segments) {
+      requireValue(typeof segment?.text === 'string' && (segment.words == null || Array.isArray(segment.words)),
+        'Invalid CPU segment.');
+      if (segment.words?.length) {
+        for (const word of segment.words) record(word,true);
+      } else if (segment.text.trim()) record(segment,false);
+    }
+    const wordTiming = missing ? 'missing' : words.length ? 'words' : intervals.length ? 'edge' : 'empty';
+    return { speech:intervals.length>0, intervals, sha256, wordTiming, words:missing ? [] : words };
+  };
 }
 
 async function fileHash(path, signal) {
@@ -73,13 +133,33 @@ export function createMediaAccess({ roots, testRoots = [], ffprobe, defaultSourc
       'The media file has no usable audio stream');
       const stream = streams.find(item => item.disposition?.default === 1) ?? streams[0];
       const tag = String(stream.tags?.language ?? '').toLowerCase();
-      const sourceLanguage = /^[a-z]{2}$/.test(tag) ? tag : (languageAliases[tag] ?? defaultSourceLanguage);
+      const tagLanguage = /^[a-z]{2}$/.test(tag) ? tag : Object.hasOwn(languageAliases, tag) ? languageAliases[tag] : undefined;
+      const sourceLanguage = tagLanguage ?? defaultSourceLanguage;
       const durationMs = Math.round(Number(format?.duration) * 1000);
       return { mediaPath: physical, sourceRevision: await fileHash(physical, signal),
-        streamIndex: stream.index, sourceLanguage,
+        streamIndex: stream.index, sourceLanguage, sourceLanguageTagged: tagLanguage !== undefined,
         ...(Number.isSafeInteger(durationMs) && durationMs > 0 ? { durationMs } : {}) };
     },
 
+    async readFrame(path, atMs, signal, crop) {
+      requireValue(Number.isSafeInteger(atMs) && atMs >= 0 && isAbsolute(ffprobe), 'Invalid frame request');
+      const ffmpeg = join(dirname(ffprobe), process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
+      let filter = 'scale=min(1920\\,iw):-2';
+      if (crop !== undefined) {
+        const { x, y, width, height } = crop ?? {};
+        requireValue(crop && Object.keys(crop).length === 4 && [x,y,width,height].every(Number.isSafeInteger) &&
+          x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= 100 && y + height <= 100,
+        'Invalid frame crop; use integer percentages within the image');
+        filter = `crop=iw*${width}/100:ih*${height}/100:iw*${x}/100:ih*${y}/100,` +
+          'scale=1280:960:force_original_aspect_ratio=decrease:flags=lanczos';
+      }
+      const { stdout } = await execute(ffmpeg, ['-nostdin', '-v', 'error', '-protocol_whitelist', 'file',
+        '-ss', (atMs / 1000).toFixed(3), '-i', path, '-map', '0:V:0', '-frames:v', '1', '-an', '-sn',
+        '-vf', filter, '-f', 'image2pipe', '-c:v', 'png', 'pipe:1'],
+      { encoding: 'buffer', timeout: 20_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true, signal });
+      requireValue(stdout.subarray(0, 8).toString('hex') === '89504e470d0a1a0a', 'No video frame at this cue');
+      return stdout.toString('base64');
+    },
     async verifySource(file, purpose) {
       const path = await realpath(file.mediaPath);
       validatePurpose(path, purpose);
@@ -91,9 +171,9 @@ export function createMediaAccess({ roots, testRoots = [], ffprobe, defaultSourc
 }
 
 export function createBrokerStatus({ keyPath, whisperRoutes, fetchImpl = fetch }) {
-  return async ({ batchId, sessionId, provider, model, expectedPlanDigest, signal }) => {
+  return async ({ batchId, sessionId, provider, model, expectedPlanDigest, signal, requireMissingProof }) => {
     const route = whisperRoutes[provider];
-    requireValue(route?.model === model, 'Unknown native broker recovery route');
+    requireValue(route && typeof model === 'string' && model.length > 0, 'Unknown native broker recovery route');
     const key = (await readFile(keyPath, 'utf8')).trim();
     requireValue(key.length > 16 && !/[\r\n]/.test(key), 'Local broker credential unavailable');
     const identity = new URLSearchParams({ jobId: batchId, ownerSessionId: sessionId });
@@ -103,6 +183,12 @@ export function createBrokerStatus({ keyPath, whisperRoutes, fetchImpl = fetch }
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     if (response.status === 404) {
+      if (requireMissingProof) {
+        const body = await response.json();
+        requireValue(body?.ok === false && body.status === 'WHISPER_BATCH_NOT_FOUND' && body.externalGpu == null &&
+          (body.jobId === undefined || body.jobId === batchId) &&
+          (body.ownerSessionId === undefined || body.ownerSessionId === sessionId), 'Unconfirmed broker admission lookup');
+      }
       throw Object.assign(Error('The broker did not find the original GPU admission. Verify its saved receipt and check the same workflow status again.'), {
         code: 'gpu_admission_unconfirmed', retryable: true,
       });
@@ -126,7 +212,30 @@ async function checkMissingOutput(path) {
   throw Object.assign(Error('The destination SRT already exists'), { code: 'output_exists' });
 }
 
-export async function loadRuntime(nativeProjectDirectory) {
+export function createBrokerJournalReader(settingsFile, previousSettingsFile) {
+  async function readJournal(path, batchId) {
+    const broker = await json(path).catch(() => { throw Error('Broker journal settings unavailable'); });
+    requireValue(isAbsolute(broker.stateDirectory), 'Invalid local broker journal directory');
+    try { return await json(join(broker.stateDirectory, batchId + '.json')); }
+    catch (error) {
+      // Only a missing batch file in an accessible directory proves absence.
+      if (error.code === 'ENOENT')
+        requireValue(await stat(broker.stateDirectory).then(info => info.isDirectory(), () => false),
+          'Broker journal directory unavailable');
+      throw error;
+    }
+  }
+  return async ({ batchId }) => {
+    requireValue(uuid.test(batchId), 'Invalid local broker journal ID');
+    try { return await readJournal(settingsFile, batchId); }
+    catch (error) {
+      if (!previousSettingsFile || error.code !== 'ENOENT') throw error;
+      return readJournal(previousSettingsFile, batchId);
+    }
+  };
+}
+
+export async function loadRuntime(nativeProjectDirectory, recoverOnly) {
   const project = await realpath(join(here, '..', '..'));
   requireValue(samePath(project, await realpath(nativeProjectDirectory)), 'The native OpenCode project does not own this bridge');
   const settings = await json(join(here, 'runtime-settings.json'));
@@ -176,10 +285,6 @@ export async function loadRuntime(nativeProjectDirectory) {
     settingsFile: previousSettingsFile, desktopPointer: settings.desktopPointer,
     registryDir: settings.stateDirectory, withLock: store.withLock,
   });
-  async function readJournal(broker, batchId) {
-    requireValue(isAbsolute(broker.stateDirectory), 'Invalid local broker journal directory');
-    return json(join(broker.stateDirectory, batchId + '.json'));
-  }
   const mainBroker = createWhisperBatchClient({ keyPath: settings.brokerKeyPath });
   const cpu = createCpuRoute({ connect: createOrdinaryConnection(settings.cpu), createClient: createLlplayerMcp,
     checkMedia: media.verifySource });
@@ -188,15 +293,7 @@ export async function loadRuntime(nativeProjectDirectory) {
     provision: provision.prepare, broker: { run: mainBroker.run, status: createBrokerStatus({
       keyPath: settings.brokerKeyPath, whisperRoutes,
     }) },
-    async readBrokerJournal({ batchId }) {
-      requireValue(uuid.test(batchId), 'Invalid local broker journal ID');
-      const broker = await json(settings.brokerSettingsFile);
-      try { return await readJournal(broker, batchId); }
-      catch (error) {
-        if (!previousSettingsFile || error.code !== 'ENOENT') throw error;
-        return readJournal(await json(previousSettingsFile), batchId);
-      }
-    },
+    readBrokerJournal: createBrokerJournalReader(settings.brokerSettingsFile, previousSettingsFile),
     connectDraft: createGpuDraftConnector({ createClient: createLlplayerMcp,
       async connect(binding, signal) {
         if (previousProvision && typeof binding?.stateDirectory === 'string') {
@@ -211,9 +308,10 @@ export async function loadRuntime(nativeProjectDirectory) {
       },
     }),
   });
-  const controller = createBridgeController({ store, routes: { cpu, gpu }, ...media, publish: publishTranslation,
-    verifyExportReceipt, checkMissingOutput });
+  const controller = createBridgeController({ store, routes: { cpu, gpu }, ...media, readProbe: createProbeReader(settings.stateDirectory), publish: publishTranslation,
+    verifyExportReceipt, checkMissingOutput, saveSourceSrt: publishSourceSrt });
   // Startup cleanup of media claims left by a previous boot or a dead process.
-  await controller.recoverClaims().catch(() => {});
+  if (recoverOnly) await controller.recoverClaims(recoverOnly);
+  else await controller.recoverClaims().catch(() => {});
   return controller;
 }

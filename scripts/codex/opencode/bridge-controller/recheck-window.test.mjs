@@ -4,8 +4,9 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
 import test from 'node:test';
 import { recheckWindow } from './project/.opencode/skills/llplayer-subtitles/recheck-window.mjs';
+import * as runtime from './runtime.mjs';
 
-async function fixture(t) {
+async function fixture(t, segments = [{ start: 1.25, end: 2.5, text: ' recovered words ' }]) {
   const root = await mkdtemp(join(tmpdir(), 'llplayer-recheck-test-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const mediaRoot = join(root, 'originals');
@@ -52,7 +53,7 @@ async function fixture(t) {
     assert.equal(relative(file, engine), '');
     const outputDir = args[args.indexOf('--output_dir') + 1];
     await writeFile(join(outputDir, 'window.json'), JSON.stringify({
-      language: 'en', segments: [{ start: 1.25, end: 2.5, text: ' recovered words ' }],
+      language: 'en', segments,
     }));
     return { stdout: '' };
   };
@@ -91,6 +92,72 @@ test('uses the default track, omits explicit language for auto, and does not pub
   assert.equal(result.streamIndex, 8);
   assert.ok(!f.calls.at(-1).args.includes('--language'));
   assert.equal(f.calls.at(-1).args[f.calls.at(-1).args.indexOf('--output_format') + 1], 'json');
+});
+
+test('probe evidence is bound to the source, track, time, on-disk bytes and a local receipt UUID', async t => {
+  const f=await fixture(t);
+  const receipt=await recheckWindow([f.input,'7.25','20','en','3'],f.options);
+  const id=basename(receipt.outputDirectory);
+  assert.equal(receipt.receiptId,id);
+  const read=runtime.createProbeReader(f.stateDirectory);
+  const file={mediaPath:f.input,sourceRevision:receipt.sourceSha256,streamIndex:3};
+  assert.equal((await read(file,id,8500,9750)).speech,true);
+  assert.equal((await read(file,id,10000,14000)).speech,false);
+  await assert.rejects(read(file,'../'+id,8500,9750),/receipt/i);
+  await assert.rejects(read(file,id,7000,9750),/window/i);
+  await assert.rejects(read({...file,streamIndex:8},id,8500,9750),/source|track/i);
+  await assert.rejects(read({...file,sourceRevision:'f'.repeat(64)},id,8500,9750),/source/i);
+  await assert.rejects(read({...file,mediaPath:f.unrelated},id,8500,9750),/source/i);
+  await writeFile(receipt.rawJsonPath,'{"segments":[]}');
+  await assert.rejects(read(file,id,8500,9750),/hash|changed/i);
+});
+
+test('extracts only the words of a gap, clipping times and assigning a shared midpoint once', async t => {
+  const f=await fixture(t,[{start:0,end:5,text:'Check the light first, alright? So, move it.',words:[
+    {start:1,end:2.06,word:' first,'}, {start:2.22,end:2.44,word:' alright?'},
+    {start:2.56,end:2.92,word:' So,'}, {start:3,end:3.42,word:' move'}]}]);
+  const r=await recheckWindow([f.input,'5.25','10.25','en','3'],f.options);
+  const read=runtime.createProbeReader(f.stateDirectory);
+  const probe=(a,b)=>read({mediaPath:f.input,streamIndex:3,sourceRevision:r.sourceSha256},r.receiptId,a,b);
+  const gap=await probe(7349,8129);
+  assert.deepEqual(gap.words,[{startMs:7470,endMs:7690,text:'alright?'},{startMs:7810,endMs:8129,text:'So,'}]);
+  assert.deepEqual((await probe(7349,7990)).words.map(w=>w.text),['alright?']);
+  assert.deepEqual((await probe(7990,8250)).words,[{startMs:7990,endMs:8170,text:'So,'}]);
+  const edge=await probe(8129,8250);
+  assert.equal(edge.speech,true);
+  assert.equal(edge.wordTiming,'edge');
+  assert.deepEqual(edge.words,[]);
+  assert.equal((await probe(7310,7470)).speech,false);
+});
+
+test('an untimed segment is neither scoped words nor silence; malformed word evidence is rejected', async t => {
+  for(const words of [undefined,[],[{start:1.25,end:2.5}], [{start:1.5,end:1.1,word:'broken'}]]) {
+    const f=await fixture(t,[{start:1.25,end:2.5,text:'Context with no reliable words.',words}]);
+    const r=await recheckWindow([f.input,'0','10','en','3'],f.options);
+    const read=runtime.createProbeReader(f.stateDirectory);
+    const probe=read({mediaPath:f.input,streamIndex:3,sourceRevision:r.sourceSha256},r.receiptId,1300,1800);
+    if(words?.length) await assert.rejects(probe,/word|timestamp/i);
+    else {
+      const proof=await probe;
+      assert.equal(proof.speech,true);
+      assert.equal(proof.wordTiming,'missing');
+      assert.deepEqual(proof.words,[]);
+    }
+  }
+});
+
+test('the explicit test window is limited to configured test media', async t => {
+  const f=await fixture(t);
+  await assert.rejects(recheckWindow([f.input,'0','10','en','--test'],f.options));
+  await assert.rejects(recheckWindow([f.unrelated,'0','10','en','--test'],f.options));
+  assert.equal(f.calls.length,0);
+  const receipt=await recheckWindow([f.testInput,'0','10','en','3','--test'],f.options);
+  assert.equal(receipt.purpose,'test');
+  assert.equal(receipt.streamIndex,3);
+  const read=runtime.createProbeReader(f.stateDirectory);
+  const file={mediaPath:f.testInput,sourceRevision:receipt.sourceSha256,streamIndex:3};
+  assert.equal((await read(file,receipt.receiptId,0,10000,'test')).speech,true);
+  await assert.rejects(read(file,receipt.receiptId,0,10000,'final'),/purpose/);
 });
 
 test('rejects out-of-policy input before processing', async t => {

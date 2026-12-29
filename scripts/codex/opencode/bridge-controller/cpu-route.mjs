@@ -218,7 +218,7 @@ export function createOrdinaryConnection({ discoveryFile, configDirectory, state
     const omissionCapability = findCapability('recognition.omissions.read');
     const omissionsSupported = omissionCapability?.available === true && omissionCapability.supported === true &&
       Object.hasOwn(findCapability(recognitionOperation).inputSchema.properties, 'detectAsrOmissions');
-    return { identity, omissionsSupported, call: async (name, args) => {
+    return { identity, instanceId: live.instanceId, omissionsSupported, call: async (name, args) => {
       if (name === 'llplayer_job_get' && uuidPattern.test(args.jobId ?? '') && args.sessionId == null) {
         const result = await request('/v1/jobs/' + args.jobId + '?profileId=default', undefined, 'job');
         return result?.jobId === null && result.error?.code === 'job_not_found' ? result
@@ -291,7 +291,10 @@ export function createOrdinaryConnection({ discoveryFile, configDirectory, state
 
 const sourceRecord = file => ({ mediaPath: file.mediaPath, sourceRevision: file.sourceRevision,
   ...(file.streamIndex === undefined ? {} : { streamIndex: file.streamIndex }),
-  ...(file.sourceLanguage === undefined ? {} : { sourceLanguage: file.sourceLanguage }) });
+  ...(file.sourceLanguage === undefined ? {} : { sourceLanguage: file.sourceLanguage }),
+  ...(file.sourceLanguageTagged === undefined ? {} : { sourceLanguageTagged: file.sourceLanguageTagged }) });
+// Only a source without a track tag lets Whisper detect its language; an older journal keeps its profile language.
+const requestLanguage = source => source.sourceLanguageTagged === false ? undefined : source.sourceLanguage;
 
 export function createCpuRoute({ connect, createClient, checkMedia = checkPhysicalMedia,
   uuid = randomUUID, pageSize = 32 } = {}) {
@@ -323,6 +326,7 @@ export function createCpuRoute({ connect, createClient, checkMedia = checkPhysic
 
   async function recognize(workflow, save, context = {}) {
     let checkedFirstAdmission = workflow.routeState?.profileIdentity === undefined;
+    if (context.reconcileOnly && checkedFirstAdmission) fail('cpu_scope_mismatch', 'Resume requires a saved CPU profile.');
     if (checkedFirstAdmission) await context.verifyRequestedModel();
     const { binding, state } = await attach(workflow, context);
     const { detectAsrOmissions } = state;
@@ -334,11 +338,34 @@ export function createCpuRoute({ connect, createClient, checkMedia = checkPhysic
         ? { ...args, input: { ...args.input, detectAsrOmissions } } : args) });
     const outcomes = () => state.entries.flatMap(entry => entry.outcome ? [entry.outcome] : []);
     const pending = status => ({ pending: true, state: status, files: outcomes() });
-    async function persist() { await save(structuredClone(state)); }
+    async function persist(completed) { await save(structuredClone(state), completed); }
 
     for (const entry of state.entries) {
       if (entry.outcome) continue;
       const source = entry.source;
+      // Only a later ordinary poll can reach the next untouched course item, after all earlier jobs settled.
+      const untouched = entry.request === null && entry.jobId === null && state.entries[0].outcome != null;
+      if (context.reconcileOnly && untouched && !context.allowUntouched) return { pending: true,
+        error: { code: 'next_source_pending', message: 'Poll status to continue with the next untouched course item.' } };
+      const lost = entry.request && entry.jobId === null;
+      const replay = lost && uuidPattern.test(entry.requestInstanceId ?? '') &&
+        sameId(entry.requestInstanceId, binding.instanceId);
+      if ((lost && !replay) || (context.reconcileOnly && !untouched && !replay &&
+          (!entry.request || !uuidPattern.test(entry.jobId ?? '')))) {
+        return { blocked: true, error: { code: 'recognition_unconfirmed',
+          message: 'No acknowledged CPU job or matching original ControlHost instance. Do not start a second job.' } };
+      }
+      if (replay) {
+        const input = entry.request.input;
+        if (!samePath(input?.mediaPath, source.mediaPath) || !sameDigest(input?.sourceRevision,source.sourceRevision) ||
+          (source.streamIndex !== undefined && source.streamIndex !== input.streamIndex))
+          fail('cpu_scope_mismatch', 'The CPU request refers to a different physical source.');
+        const expected = client.recognitionRequest({mediaPath:input.mediaPath, sourceRevision:input.sourceRevision,
+          streamIndex:input.streamIndex}, {requestId:entry.request.requestId,
+          sourceLanguage:requestLanguage(source), targetLanguage:workflow.targetLanguage});
+        if (!uuidPattern.test(entry.request.requestId) || !isDeepStrictEqual(expected, entry.request))
+          fail('cpu_scope_mismatch', 'The saved CPU request differs from the verified source or stream.');
+      }
       if (entry.jobId === null) {
         if (!checkedFirstAdmission) await context.verifyRequestedModel();
         checkedFirstAdmission = false;
@@ -350,16 +377,21 @@ export function createCpuRoute({ connect, createClient, checkMedia = checkPhysic
           fail('stale_media', 'The ordinary ControlHost probed a different source or revision.');
         }
         entry.request = client.recognitionRequest(selected, { requestId: uuid(),
-          sourceLanguage: source.sourceLanguage, targetLanguage: workflow.targetLanguage });
+          sourceLanguage:requestLanguage(source), targetLanguage: workflow.targetLanguage });
+        entry.requestInstanceId = binding.instanceId;
         await persist();
       }
       let job;
       try {
         job = await client.attachRecognition({ request: entry.request, jobId: entry.jobId }, async event => {
-          entry.request = event.request;
+          if (!isDeepStrictEqual(entry.request, event.request) ||
+            (event.jobId !== null && !uuidPattern.test(event.jobId)) ||
+            (entry.jobId !== null && !sameId(entry.jobId,event.jobId)))
+            fail('cpu_scope_mismatch', 'The CPU recognition acknowledgement differs from the saved request.');
           entry.jobId = event.jobId;
           await persist();
         });
+        if (!sameId(job?.jobId,entry.jobId)) fail('cpu_scope_mismatch', 'The CPU job returned a different identity.');
       } catch (error) {
         if (error.uncertain || error.retryable || entry.jobId && error.code === 'job_not_found') {
           return pending('recognition_unconfirmed');
@@ -387,7 +419,10 @@ export function createCpuRoute({ connect, createClient, checkMedia = checkPhysic
             !Array.isArray(draft.cues) || draft.cues.length !== summary.totalCount) {
           return pending('draft_unconfirmed');
         }
-        entry.outcome = { mediaPath: source.mediaPath, draft: { jobId: job.jobId, documentId: draft.documentId,
+        // The document is the receipt of the language Whisper detected from speech without a track tag.
+        const detected = source.sourceLanguageTagged === false && /^[a-z]{2}$/.test(draft.sourceLanguage ?? '');
+        entry.outcome = { mediaPath: source.mediaPath, ...(detected ? { detectedSourceLanguage: draft.sourceLanguage } : {}),
+          draft: { jobId: job.jobId, documentId: draft.documentId,
           revision: draft.revision, totalCount: draft.totalCount, mediaPath: source.mediaPath,
           targetLanguage: draft.targetLanguage, sourceCues: draft.cues.map(({ cueId, start, end, text }) =>
             ({ cueId, start, end, text })) }, ...(detectAsrOmissions === undefined ? {} : {
@@ -396,7 +431,7 @@ export function createCpuRoute({ connect, createClient, checkMedia = checkPhysic
       } else {
         return pending(job.status === 'completed' ? 'external_draft_unconfirmed' : job.status);
       }
-      await persist();
+      await persist(entry.outcome);
     }
     return { files: outcomes() };
   }

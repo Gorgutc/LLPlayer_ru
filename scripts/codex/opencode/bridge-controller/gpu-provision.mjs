@@ -23,7 +23,6 @@ const samePath = (left, right) => absoluteLocal(left) && absoluteLocal(right) &&
 const terminalJobs = new Set(['awaitingTranslation', 'completed', 'failed', 'cancelled', 'interrupted']);
 const stalledJobs = new Set(['waitingForResource', 'awaitingCleanup']);
 const activeJobs = new Set(['accepted', 'running', 'cancelling']);
-const discoveryToleranceMs = 1000;
 
 function need(condition, message) {
   if (!condition) throw new Error(message);
@@ -264,6 +263,7 @@ async function responseJson(response, limit = 524288) {
 function requestAllowed(path, body) {
   if (body === undefined)
     return path === '/v1/identity' || path === '/v1/state?profileId=default' ||
+      path === '/v1/capabilities?profileId=default' ||
       /^\/v1\/jobs\/[0-9a-f-]{36}\?profileId=default$/i.test(path);
   return path === '/v1/operations' && operations.has(body?.operationId) &&
     body.scope?.profileId === 'default' && body.scope.sessionId == null;
@@ -291,9 +291,11 @@ async function validateFiles(files, signal) {
   const requests = new Set();
   const validated = [];
   for (const file of files) {
-    const { mediaPath, streamIndex, sourceLanguage, sourceRevision, requestId } = file ?? {};
+    const { mediaPath, streamIndex, sourceLanguage, sourceLanguageTagged, sourceRevision, requestId } = file ?? {};
+    // Only a source without a track tag goes to the plan without a language, so Whisper detects it from speech.
+    const tagged = sourceLanguageTagged !== false;
     need(absoluteLocal(mediaPath) && mediaPath.length <= 1400 && Number.isSafeInteger(streamIndex) &&
-      streamIndex >= 0 && /^[a-z]{2}$/.test(sourceLanguage ?? '') && shaPattern.test(sourceRevision ?? '') &&
+      streamIndex >= 0 && (!tagged || /^[a-z]{2}$/.test(sourceLanguage ?? '')) && shaPattern.test(sourceRevision ?? '') &&
       uuid.test(requestId ?? '') && !paths.has(pathKey(mediaPath)) && !requests.has(requestId),
     'The CUDA batch input is not unique or has not been verified');
     const info = await metadata(mediaPath);
@@ -301,7 +303,7 @@ async function validateFiles(files, signal) {
       await fileSha(mediaPath, signal) === sourceRevision.toLowerCase(), 'The approved CUDA source has changed');
     paths.add(pathKey(mediaPath));
     requests.add(requestId);
-    validated.push({ mediaPath, streamIndex, sourceLanguage, sourceRevision, requestId });
+    validated.push({ mediaPath, streamIndex, ...(tagged ? { sourceLanguage } : {}), sourceRevision, requestId });
   }
   return validated;
 }
@@ -361,23 +363,11 @@ export function createGpuProvision({
       throw unready('The dedicated ControlHost reports an unknown job state', false);
   }
 
-  // A ready phase only proves the HTTP identity survived. The engine log and the durable job
-  // store are the two files the host writes before it can admit work; a live process that never
-  // produced them, or that still parks a job, is alive but not ready for a new Whisper batch.
-  async function assertWorkerFiles(settings, signal, engineDeadline = 0) {
+  // The engine log is written lazily; only the host's own identity, capabilities and state prove readiness.
+  async function assertWorkerFiles(settings) {
     const discovery = await metadata(settings.discoveryFile);
     need(discovery?.isFile() && !discovery.isSymbolicLink(),
       'The dedicated ControlHost discovery is not a regular file');
-    for (;;) {
-      const engine = await metadata(join(settings.stateDirectory, 'control-engine.log'));
-      if (engine?.isFile() && !engine.isSymbolicLink() &&
-        engine.mtimeMs >= discovery.mtimeMs - discoveryToleranceMs) break;
-      // A just-launched host starts its engine asynchronously after publishing its descriptor.
-      // A reused idle host must already have an engine from this instance; otherwise it is stale.
-      if (Date.now() >= engineDeadline)
-        throw unready('The dedicated ControlHost engine did not start with this instance');
-      await wait(readinessTickMs, undefined, { signal });
-    }
     const storePath = join(settings.stateDirectory, 'Automation', 'jobs.sqlite');
     const store = await metadata(storePath);
     if (!(store?.isFile() && !store.isSymbolicLink() && store.size > 0))
@@ -386,14 +376,19 @@ export function createGpuProvision({
     await handle.close();
   }
 
-  async function probeReady(settings, instanceId, request, signal, engineDeadline, checkEngine = true) {
+  async function probeReady(settings, instanceId, request, signal) {
     signal?.throwIfAborted();
-    // An adopted host answers its own state endpoint; its startup engine log may never be
-    // rewritten, so the file heuristic cannot prove anything about it.
-    if (checkEngine) await assertWorkerFiles(settings, signal, engineDeadline);
     let state;
-    try { state = await request('/v1/state?profileId=default', undefined, signal); }
-    catch (error) {
+    try {
+      await assertWorkerFiles(settings);
+      const caps = await request('/v1/capabilities?profileId=default', undefined, signal);
+      const find = id => caps?.operations?.find(item => item?.operation?.id === id &&
+        item.supported === true && item.available === true);
+      const properties = find('recognition.start')?.inputSchema?.properties;
+      need(properties && Object.hasOwn(properties, 'detectAsrOmissions') && find('recognition.omissions.read'),
+        'The dedicated ControlHost does not support omission checks');
+      state = await request('/v1/state?profileId=default', undefined, signal);
+    } catch (error) {
       signal?.throwIfAborted();
       // An unreadable job store may hide a live batch. Report it; never kill what cannot be inspected.
       throw Object.assign(unready('The dedicated ControlHost did not answer its readiness probe', false),
@@ -403,10 +398,10 @@ export function createGpuProvision({
     return state;
   }
 
-  async function awaitReady(settings, instanceId, request, signal, engineDeadline = 0, checkEngine = true) {
+  async function awaitReady(settings, instanceId, request, signal) {
     let last;
     for (let attempt = 0; attempt < readinessAttempts; attempt++) {
-      try { return await probeReady(settings, instanceId, request, signal, engineDeadline, checkEngine); }
+      try { return await probeReady(settings, instanceId, request, signal); }
       catch (error) { signal?.throwIfAborted(); last = error; }
       if (attempt + 1 < readinessAttempts) await wait(readinessTickMs, undefined, { signal });
     }
@@ -466,7 +461,7 @@ export function createGpuProvision({
       identity.processId === discovery.processId && samePath(identity.stateDirectory, settings.stateDirectory)))
       throw identityConflict('The live dedicated ControlHost identity changed');
     // A busy or parked host is alive but not ready: fail closed, never stop it, never orphan a plan.
-    await probeReady(settings, identity.instanceId, request, signal, 0, false);
+    await probeReady(settings, identity.instanceId, request, signal);
     const boot = await readBoot(signal);
     signal?.throwIfAborted();
     const processStartedAt = await readProcessStart(discovery.processId, signal);
@@ -517,6 +512,11 @@ export function createGpuProvision({
 
   async function ensureWorker(settings, profileDigest, signal) {
     let worker = await readJson(registryPath, 16384, true);
+    // A lost registry is rebuilt from the live host of this profile; nothing is stopped or relaunched.
+    if (!worker && await metadata(settings.discoveryFile)) {
+      const adopted = await adoptLiveHost(settings, profileDigest, undefined, signal);
+      if (adopted) return adopted;
+    }
     if (worker) {
       // An unconfirmed launch is resolved below by its boot evidence, never by adoption.
       const adopted = worker.phase === 'launching' ? undefined :
@@ -552,7 +552,7 @@ export function createGpuProvision({
           }
           if (authenticated) {
             let stale;
-            try { await awaitReady(settings, worker.instanceId, authenticated.request, signal, 0, !worker.adoptedAt); }
+            try { await awaitReady(settings, worker.instanceId, authenticated.request, signal); }
             catch (error) {
               signal?.throwIfAborted();
               // A host that reports another owner or a live foreign batch is never stopped.
@@ -598,7 +598,7 @@ export function createGpuProvision({
     }
     signal?.throwIfAborted();
     if (!ready) throw new Error('The dedicated ControlHost identity did not become available', { cause: lastError });
-    try { await awaitReady(settings, ready.binding.instanceId, ready.request, startupSignal, Date.now() + startupDeadlineMs); }
+    try { await awaitReady(settings, ready.binding.instanceId, ready.request, startupSignal); }
     catch (error) {
       // A caller abort still propagates; the startup deadline becomes a retryable readiness failure.
       signal?.throwIfAborted();
@@ -613,7 +613,8 @@ export function createGpuProvision({
     signal?.throwIfAborted();
     need(uuid.test(batchId ?? '') && targetLanguage === 'ru', 'Expected a verified Russian CUDA batch intent');
     need(detectAsrOmissions === undefined || typeof detectAsrOmissions === 'boolean', 'detectAsrOmissions must be a boolean');
-    const plan = { schema: detectAsrOmissions === undefined ? 1 : 2, batchId, targetLanguage,
+    // Schema 3 is the first plan that may omit a file language; schemas 1 and 2 stay valid for saved admissions.
+    const plan = { schema: 3, batchId, targetLanguage,
       ...(detectAsrOmissions === undefined ? {} : { detectAsrOmissions }), files: await validateFiles(files, signal) };
     const bytes = Buffer.from(JSON.stringify(plan, null, 2) + '\n');
     need(bytes.length <= 32768, 'The CUDA batch plan exceeds the broker limit');

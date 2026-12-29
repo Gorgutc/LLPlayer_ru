@@ -16,13 +16,14 @@ const ordinaryProfile = 'ordinary-cpu';
 const first = { mediaPath: 'C:/work/first.mp4', sourceRevision, streamIndex: 2, sourceLanguage: 'en' };
 const second = { mediaPath: 'C:/work/second.mp4', sourceRevision, streamIndex: 2, sourceLanguage: 'en' };
 
-function fixture({ status = 'awaitingTranslation', lost = false, localProfile = ordinaryProfile, omissionsSupported = true } = {}) {
+function fixture({ status = 'awaitingTranslation', lost = false, localProfile = ordinaryProfile, omissionsSupported = true,
+  returnedId, draftLanguage = 'en' } = {}) {
   let requestCounter = 0;
   let state;
   const starts = [];
   const calls = [];
   const requestId = () => `a4e58cfe-2142-47ec-a8a9-${String(++requestCounter).padStart(12, '0')}`;
-  const connect = async () => ({ identity: localProfile, omissionsSupported, call: async (name, args) => {
+  const connect = async () => ({ identity: localProfile, instanceId: cueId, omissionsSupported, call: async (name, args) => {
     calls.push({ name, args });
     if (name === 'llplayer_recognition_omissions_read') return { error: null, value: {
       jobId, omissionDetection: omissionSummary(true),
@@ -33,10 +34,11 @@ function fixture({ status = 'awaitingTranslation', lost = false, localProfile = 
   } });
   const createClient = ({ call }) => ({
     call,
-    probe: async source => ({ ...source, streamIndex: source.streamIndex ?? 2, sourceRevision }),
+    // Like the shared LLPlayer client: the probe confirms the physical source, and no language is sent as undefined.
+    probe: async source => ({ mediaPath: source.mediaPath, streamIndex: source.streamIndex ?? 2, sourceRevision }),
     recognitionRequest: (source, options) => ({ requestId: options.requestId, input: {
-      ...source, sourceLanguage: options.sourceLanguage, externalTargetLanguage: options.targetLanguage,
-      requirePhysicalSource: true,
+      ...source, ...(options.sourceLanguage === undefined ? {} : { sourceLanguage: options.sourceLanguage }),
+      externalTargetLanguage: options.targetLanguage, requirePhysicalSource: true,
     } }),
     attachRecognition: async (entry, persist) => {
       if (entry.jobId === null) {
@@ -49,13 +51,13 @@ function fixture({ status = 'awaitingTranslation', lost = false, localProfile = 
         entry = { request: entry.request, jobId: entry.request.input.mediaPath === first.mediaPath ? jobId : secondJobId };
         await persist(entry);
       }
-      return { jobId: entry.jobId, status: typeof status === 'function' ? status() : status, value: { documentId: entry.jobId, revision, totalCount: 1,
+      return { jobId: returnedId ?? entry.jobId, status: typeof status === 'function' ? status() : status, value: { documentId: entry.jobId, revision, totalCount: 1,
         targetLanguage: 'ru', ...(typeof state?.detectAsrOmissions === 'boolean'
           ? { omissionDetection: omissionSummary(state.detectAsrOmissions) } : {}) } };
     },
     readDraft: async ({ jobId, revision: actual }) => {
       assert.equal(actual, revision);
-      return { documentId: jobId, revision, totalCount: 1, targetLanguage: 'ru', sourceLanguage: 'en', cues: sourceCues };
+      return { documentId: jobId, revision, totalCount: 1, targetLanguage: 'ru', sourceLanguage: draftLanguage, cues: sourceCues };
     },
   });
   const route = createCpuRoute({ connect, createClient, checkMedia: async () => {}, uuid: requestId });
@@ -84,6 +86,64 @@ test('attaches a ready CPU draft only to the same path, persisted job, and profi
     /owned|different/);
   const replaced = fixture({ localProfile: 'other-cpu-profile' });
   await assert.rejects(replaced.route.clientFor(result.files[0], workflow), /profile|binding/);
+});
+
+test('339: CPU transfer polls acknowledged jobs only and refuses a substituted host', async () => {
+  for (const lost of [true, false]) {
+    const f = fixture({ lost, status: 'running' });
+    await f.route.recognize(f.workflow, f.save, f.context);
+    const workflow = { ...f.workflow, routeState: f.getState() };
+    if (lost) workflow.routeState.entries[0].requestInstanceId = secondJobId;
+    const ctx = { reconcileOnly: true };
+    const result = await f.route.recognize(workflow, f.save, ctx);
+    assert.equal(lost ? result.blocked : result.pending, true);
+    assert.equal(f.starts.length, 1);
+    await assert.rejects(fixture({ localProfile: 'foreign' }).route.recognize(workflow, f.save, ctx), /profile/);
+  }
+});
+
+test('339: CPU lost acknowledgement reuses one exact request on the attested instance only', async () => {
+  const f = fixture({lost:true});
+  f.workflow.files = [first];
+  await f.route.recognize(f.workflow,f.save,f.context);
+  const state = f.getState();
+  const resume = routeState => f.route.recognize({...f.workflow,routeState},f.save,{...f.context,reconcileOnly:true});
+  assert.equal(state.entries[0].requestInstanceId,cueId);
+  for (const instance of [undefined,secondJobId]) {
+    const changed = structuredClone(state);
+    changed.entries[0].requestInstanceId=instance;
+    assert.equal((await resume(changed)).error.code,'recognition_unconfirmed');
+  }
+  const tampered=structuredClone(state);
+  tampered.entries[0].request.input.mediaPath=second.mediaPath;
+  await assert.rejects(resume(tampered),{code:'cpu_scope_mismatch'});
+  assert.equal(f.starts.length,1);
+  const ready = await resume(state);
+  assert.deepEqual(f.starts,[state.entries[0].request,state.entries[0].request]);
+  assert.equal(ready.files[0].draft.jobId,jobId);
+  assert.equal((await resume(f.getState())).files[0].draft.jobId,jobId);
+  assert.equal(f.starts.length,2);
+  const wrong=fixture({lost:true,returnedId:secondJobId});
+  wrong.workflow.files=[first];
+  await wrong.route.recognize(wrong.workflow,wrong.save,wrong.context);
+  await assert.rejects(wrong.route.recognize({...wrong.workflow,routeState:wrong.getState()},wrong.save,
+    {...wrong.context,reconcileOnly:true}),{code:'cpu_scope_mismatch'});
+  assert.equal(wrong.getState().entries[0].outcome,null);
+});
+
+test('339: only a verified later poll may start the untouched next course item', async () => {
+  let status = 'running';
+  const f = fixture({status: () => status});
+  await f.route.recognize(f.workflow, f.save, f.context);
+  status = 'awaitingTranslation';
+  const poll = context => f.route.recognize({ ...f.workflow, routeState: f.getState() }, f.save,
+    { reconcileOnly: true, ...context });
+  assert.equal((await poll({})).error.code, 'next_source_pending');
+  assert.equal(f.starts.length, 1);
+  await assert.rejects(poll({ allowUntouched: true, async verifyRequestedModel() { throw Error('wrong model'); } }), /wrong model/);
+  const done = await poll({ allowUntouched: true, ...f.context });
+  assert.equal(done.files.length, 2);
+  assert.deepEqual(f.starts.map(x => x.input.mediaPath), [first.mediaPath, second.mediaPath]);
 });
 
 test('a lost start acknowledgement resumes with the identical UUID and body before the next input', async () => {
@@ -317,4 +377,27 @@ test('model mismatch prevents new CPU work and retains the identity of an admitt
   assert.equal(f.starts.length, 1);
   assert.equal(f.getState().entries[0].outcome.draft.jobId, jobId);
   assert.equal(f.getState().entries[1].jobId, null);
+});
+
+test('source srt: an untagged CPU source lets Whisper detect the language; a tagged or older one keeps its request language', async () => {
+  for (const [tagged, draftLanguage, requestLanguage, detected] of [
+    [false, 'de', undefined, 'de'], [false, null, undefined, undefined],
+    [true, 'de', 'en', undefined], [undefined, 'de', 'en', undefined]]) {
+    const f = fixture({ lost: true, draftLanguage });
+    f.workflow.files = [{ ...first, ...(tagged === undefined ? {} : { sourceLanguageTagged: tagged }) }];
+    const initial = await f.route.recognize(f.workflow, f.save, f.context);
+    assert.equal(initial.pending, true);
+    const { request, source } = f.getState().entries[0];
+    assert.equal(source.sourceLanguageTagged, tagged);
+    assert.equal(Object.hasOwn(request.input, 'sourceLanguage'), requestLanguage !== undefined, `tagged ${tagged}`);
+    assert.equal(request.input.sourceLanguage, requestLanguage);
+    assert.equal(Object.hasOwn(request.input, 'sourceLanguageTagged'), false);
+    // Reconnecting on the attested instance replays the saved request through its own control.
+    const ready = await f.route.recognize({ ...f.workflow, routeState: f.getState() }, f.save,
+      { ...f.context, reconcileOnly: true });
+    assert.deepEqual(ready.files[0].draft.sourceCues, sourceCues, `tagged ${tagged}`);
+    assert.deepEqual(f.starts, [request, request]);
+    assert.equal(Object.hasOwn(ready.files[0], 'detectedSourceLanguage'), detected !== undefined, `tagged ${tagged}`);
+    assert.equal(ready.files[0].detectedSourceLanguage, detected);
+  }
 });

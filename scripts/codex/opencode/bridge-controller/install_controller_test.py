@@ -63,7 +63,10 @@ class InstallTests(unittest.TestCase):
         for path in installer.DOCUMENTS:
             self.write(self.project / path, b"old\r\n")
             self.write(self.source / "project" / path, b"new\n")
-        self.write(self.source / "project" / RECHECK, b"recheck runner")
+        for path in installer.SKILL_SUPPORT:
+            self.write(self.source / "project" / path, path.name.encode("utf-8"))
+        # A test next to the tools is not part of the install and must stay out of the project.
+        self.write(self.source / "project/.opencode/skills/llplayer-batch-translation/test/glossary-tools.test.mjs", b"decoy test")
         for path, contents in SUBTITLE_ENTRYPOINTS.items():
             self.write(self.source / "project" / path, contents)
         self.write(self.source / "project/.opencode/commands/unrelated.md", b"not part of the install")
@@ -112,8 +115,17 @@ class InstallTests(unittest.TestCase):
 
     def test_installs_the_recheck_skill_runner(self):
         receipt = self.run_install()
-        self.assertEqual((self.project / RECHECK).read_bytes(), b"recheck runner")
+        self.assertEqual((self.project / RECHECK).read_bytes(), b"recheck-window.mjs")
         self.assertIn(RECHECK.as_posix(), receipt["files"])
+
+    def test_installs_skill_support_into_new_directories(self):
+        tools = Path(".opencode/skills/llplayer-batch-translation/tools")
+        self.assertFalse((self.project / tools).exists())
+        receipt = self.run_install()
+        for path in installer.SKILL_SUPPORT:
+            self.assertEqual((self.project / path).read_bytes(), path.name.encode("utf-8"))
+            self.assertIsNone(receipt["files"][path.as_posix()]["beforeSha256"])
+        self.assertFalse((self.project / ".opencode/skills/llplayer-batch-translation/test").exists())
 
     def test_installs_only_the_subtitle_entrypoints_into_new_directories(self):
         for path in SUBTITLE_ENTRYPOINTS:
@@ -212,6 +224,7 @@ class InstallTests(unittest.TestCase):
         for path in installer.DOCUMENTS:
             self.assertEqual((self.project / path).read_bytes(), b"old\r\n")
         self.assertFalse((self.project / RECHECK).exists())
+        self.assertFalse((self.project / Path(".opencode/skills/llplayer-batch-translation/tools")).exists())
         for path in SUBTITLE_ENTRYPOINTS:
             self.assertFalse((self.project / path.parent).exists())
         self.assertTrue((self.backup / "preflight.json").exists())

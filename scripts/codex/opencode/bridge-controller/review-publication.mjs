@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, open, realpath, rename, rmdir, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, parse } from 'node:path';
-import { reviewedSrt } from './review.mjs';
+import { milliseconds, reviewedSrt } from './review.mjs';
 
 const digest = /^[a-f0-9]{64}$/i;
 const id = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -176,4 +176,43 @@ export async function finishReviewedSrt(input) {
   }
   await unlink(candidate);
   await rmdir(stage);
+}
+
+// The original speech SRT is saved beside the media once, before any translation page, and never replaced.
+export async function publishSourceSrt({ mediaPath, language, sourceCues }) {
+  // A UNC or device path is not local media.
+  need(typeof mediaPath === 'string' && isAbsolute(mediaPath) && !/^[\\/]{2}/.test(mediaPath),
+    'Expected an absolute local media path');
+  need(typeof language === 'string' && /^[a-z]{2}$/.test(language), 'Expected a two-letter source language code');
+  need(Array.isArray(sourceCues) && sourceCues.length > 0 && sourceCues.every(cue =>
+    typeof cue?.start === 'string' && typeof cue?.end === 'string' && typeof cue?.text === 'string'),
+  'Expected nonempty source cues');
+  const path = join(dirname(mediaPath), parse(mediaPath).name + '.' + language + '.srt');
+  let bytes;
+  try {
+    bytes = reviewedSrt(sourceCues.map(cue =>
+      ({ start: milliseconds(cue.start), end: milliseconds(cue.end), text: cue.text })), true);
+  } catch { return { path, state: 'failed', error: 'invalid_source_cues' }; }
+  const sha = sha256(bytes);
+  const temporary = join(dirname(mediaPath), '.llplayer-source-' + randomUUID() + '.tmp');
+  const handle = await open(temporary, 'wx', 0o600);
+  let linked = false;
+  let decided = false;
+  try {
+    try {
+      await handle.writeFile(bytes);
+      await handle.sync();
+    } finally { await handle.close(); }
+    try { await link(temporary, path); linked = true; }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    decided = true;
+  } finally {
+    // The link attempt settled the outcome; a leftover temporary name is not a failed save.
+    await unlink(temporary).catch(error => { if (!decided) throw error; });
+  }
+  if (linked) return { path, state: 'saved', sha256: sha, cueCount: sourceCues.length };
+  const existing = await inspect(path);
+  need(existing, 'The existing source SRT is no longer readable');
+  return existing.sha256 === sha ? { path, state: 'identical', sha256: sha, cueCount: sourceCues.length }
+    : { path, state: 'exists', sha256: existing.sha256 };
 }

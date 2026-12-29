@@ -6,10 +6,8 @@ const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-
 const cueId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const sha256 = /^[a-f0-9]{64}$/i;
 const session = /^ses_[a-z0-9]{1,128}$/i;
-export const gpuRouteModels = Object.freeze({
-  strata: 'qwen3.8-flash-next-unsloth-ud-q4_k_xl',
-  'broker-worker': 'qwen3.8-27b-turbo-fable-cold-fusion-735-882-heretic-uncensored-neo-coder-max-mtp',
-});
+// shortcut: the broker owns the model list and refuses a model it does not serve at acquire, upgrade to its catalog if a session must be refused earlier.
+export const gpuRouteProviders = Object.freeze(['strata']);
 const scope = { profileId: 'default', sessionId: null };
 const rowKeys = ['mediaPath', 'requestId', 'jobId', 'documentId', 'draftRevision', 'cueCount', 'revision', 'status', 'reasonCode'];
 const error = (code, message) => Object.assign(Error(message), { code });
@@ -50,17 +48,20 @@ function approvedFiles(workflow) {
   if (workflow.compute !== 'gpu' || !uuid.test(workflow.workflowId) || !['ru', 'russian'].includes(workflow.targetLanguage) ||
     !Array.isArray(workflow.files) || workflow.files.length < 1 || workflow.files.length > 16)
     throw unavailable('The dedicated Whisper route requires a bounded list of local source files and Russian output.');
-  return workflow.files.map(({ mediaPath, streamIndex, sourceLanguage, sourceRevision }, index) => {
+  return workflow.files.map(({ mediaPath, streamIndex, sourceLanguage, sourceLanguageTagged, sourceRevision }, index) => {
+    // Only a source without a track tag goes to Whisper without a language, so it detects the language from speech.
+    const tagged = sourceLanguageTagged !== false;
     if (!isAbsolute(mediaPath) || !Number.isSafeInteger(streamIndex) || streamIndex < 0 ||
-      !/^[a-z]{2}$/.test(sourceLanguage) || !sha256.test(sourceRevision))
-      throw unavailable('The GPU source must have a physical path, exact audio stream, language and source revision.');
-    return { mediaPath, streamIndex, sourceLanguage, sourceRevision, requestId: requestId(workflow.workflowId, index) };
+      (tagged && !/^[a-z]{2}$/.test(sourceLanguage)) || !sha256.test(sourceRevision))
+      throw unavailable('The GPU source must have a physical path, exact audio stream and source revision.');
+    return { mediaPath, streamIndex, ...(tagged ? { sourceLanguage } : { sourceLanguageTagged: false }), sourceRevision,
+      requestId: requestId(workflow.workflowId, index) };
   });
 }
 
+// Schemas 1 and 2 are the saved admissions of older bridges; a file names a language exactly when its source does.
 function planMatches(plan, { workflowId, detectAsrOmissions }, expected) {
-  const explicit = detectAsrOmissions !== undefined;
-  return plan?.schema === (explicit ? 2 : 1) && plan.detectAsrOmissions === detectAsrOmissions &&
+  return [1, 2, 3].includes(plan?.schema) && plan.detectAsrOmissions === detectAsrOmissions &&
     plan.batchId === workflowId && plan.targetLanguage === 'ru' &&
     Array.isArray(plan.files) && plan.files.length === expected.length &&
     plan.files.every((file, index) => {
@@ -136,7 +137,7 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
   async function initiatingRoute(workflow, context) {
     const route = typeof resolveLocalRoute === 'function' && await resolveLocalRoute(context);
     if (!route || route.sessionId !== workflow.sessionId || !session.test(route.sessionId) ||
-      !Object.hasOwn(gpuRouteModels, route.provider) || gpuRouteModels[route.provider] !== route.model ||
+      !gpuRouteProviders.includes(route.provider) ||
       typeof provision !== 'function' || typeof broker?.run !== 'function' || typeof broker?.status !== 'function' ||
       typeof readBrokerJournal !== 'function' || typeof connectDraft !== 'function')
       throw unavailable('The current native OpenCode session has no qualified local GPU route.');
@@ -152,9 +153,17 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
     return state;
   }
 
-  async function clientFor(file, workflow, context, options = {}) {
+  async function boundClient(file, workflow, context, options = {}, omissionsOnly = false) {
     const route = await initiatingRoute(workflow, context);
-    const state = ownedState(workflow.routeState, workflow, route, approvedFiles(workflow));
+    // Only read omissions or recover the exact already-started export.
+    const recovering = workflow.controlEpoch && file.publication?.exportStarted &&
+      uuid.test(file.publication.exportRequestId) && options.exportJobId === file.publication.exportJobId;
+    const adopted = (omissionsOnly || recovering) && workflow.recognized === true &&
+      workflow.routeState?.phase === 'settled' && session.test(workflow.adoptedFromSessionId) &&
+      Number.isFinite(Date.parse(workflow.adoptedAt)) && uuid.test(file.draftId) &&
+      workflow.files.some(item => item.draftId === file.draftId && item.mediaPath === file.mediaPath);
+    const admission = adopted ? { ...route, sessionId: workflow.adoptedFromSessionId } : route;
+    const state = ownedState(workflow.routeState, workflow, admission, approvedFiles(workflow));
     const selected = state.terminalFiles?.filter(row => row.mediaPath === file.mediaPath && row.jobId === file.draft?.jobId);
     const registered = selected?.[0];
     if (state.phase !== 'settled' || selected?.length !== 1 || !isReady(registered) ||
@@ -170,7 +179,7 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
 
   // Read-only reconciliation of a saved admission whose owner can no longer run.
   // The broker identity always comes from that admission, never from the caller.
-  async function reconcile(workflow) {
+  async function reconcile(workflow, requireMissingProof = false) {
     const state = workflow?.routeState;
     if (!state || state.schema !== 1 || state.kind !== 'gpu' || state.batchId !== workflow?.workflowId ||
       state.phase !== 'admission_pending' || !Array.isArray(workflow.files)) return null;
@@ -178,13 +187,13 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
     if (candidates.length === 0) return null;
     const route = { sessionId: state.sessionId, provider: state.provider, model: state.model };
     if (typeof route.sessionId !== 'string' || !session.test(route.sessionId) ||
-      !Object.hasOwn(gpuRouteModels, route.provider) || gpuRouteModels[route.provider] !== route.model) return null;
+      !gpuRouteProviders.includes(route.provider)) return null;
     const files = approvedFiles({ ...workflow, files: candidates });
     ownedState(state, workflow, route, files);
     const binding = { batchId: state.batchId, sessionId: state.sessionId, provider: state.provider,
       model: state.model, expectedPlanDigest: state.planDigest };
     let settlement;
-    try { settlement = await broker.status(binding); }
+    try { settlement = await broker.status(requireMissingProof ? { ...binding, requireMissingProof } : binding); }
     catch (cause) {
       if (cause?.code !== 'gpu_admission_unconfirmed') throw cause;
       // The broker has no record of this admission. A batch journal in the reviewed
@@ -197,21 +206,38 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
     if (settlement === null) return null;
     const journal = settlement.submitOutcome === 'not_sent' ? undefined : await readBrokerJournal(binding);
     verifyTerminal(settlement, journal, state);
-    return { settlement };
+    return { settlement, readReady: () => readOutcomes(state, settlement, files, workflow.detectAsrOmissions) };
   }
 
   return {
     reconcile,
     async recognize(workflow, save, context) {
       context?.signal?.throwIfAborted();
-      const firstAttempt = workflow.routeState == null;
+      const saved = workflow.routeState;
+      const refused = saved?.phase === 'admission_pending' && saved.startFailure?.code === 'gpu_acquire_refused' &&
+        saved.startFailure.leaseCreated === false && saved.startFailure.jobId === workflow.workflowId;
+      const firstAttempt = saved == null || (refused && context.retryAcquire === true);
+      if (context.reconcileOnly && firstAttempt) throw unsettled('Resume requires a saved GPU admission.');
       if (firstAttempt) await context.verifyRequestedModel();
-      const route = await initiatingRoute(workflow, context);
+      const current = await initiatingRoute(workflow, context);
+      const admission = (context.reconcileOnly || refused) && session.test(workflow.adoptedFromSessionId) &&
+        Number.isFinite(Date.parse(workflow.adoptedAt))
+        ? { ...current, sessionId: workflow.adoptedFromSessionId } : current;
+      const route = firstAttempt ? current : admission;
       const files = approvedFiles(workflow);
       const { detectAsrOmissions } = workflow;
       if (detectAsrOmissions !== undefined && typeof detectAsrOmissions !== 'boolean')
         throw error('invalid_arguments', 'detectAsrOmissions must be a boolean.');
       let state = workflow.routeState;
+      if (refused) {
+        ownedState(saved, workflow, admission, files);
+        if (!firstAttempt) return { blocked: true, error: saved.startFailure };
+        // Only the explicit refusal AND a fresh absence of both records allow another acquire.
+        if ((await reconcile(workflow, true))?.unconfirmed !== true) {
+          await save({ ...saved, startFailure: undefined });
+          throw unsettled('A GPU admission or worker journal exists. Check the same workflow status.');
+        }
+      }
       if (firstAttempt) {
         let prepared;
         try {
@@ -231,6 +257,9 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
           plan: prepared?.plan, planDigest: prepared?.plan ? hashJson(prepared.plan) : null,
         };
         ownedState(state, workflow, route, files);
+        if (refused && state.planDigest !== saved.planDigest)
+          throw unsettled('The approved GPU plan changed after the refusal.');
+        context?.signal?.throwIfAborted();
         await save(state);
       } else {
         ownedState(state, workflow, route, files);
@@ -244,14 +273,23 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       // like the continuous runs that always worked. The start never carries the
       // MCP tool signal: the lease outlives the request, so a request end must not
       // cancel it. Later calls, including after an OpenCode restart, reconcile the
-      // same saved admission by status and never start a second batch.
+      // saved admission by status unless an explicit start proved the prior refusal.
       // A bridge batch is a walk-away run: it is never preemptible, so an orchestrator or child
       // chat that arrives while the batch waits on the lease cannot cancel it.
       const startBinding = { ...brokerBinding, preemptible: false, signal: undefined };
       let settlement;
       let journal;
       try {
-        settlement = firstAttempt ? await broker.run(startBinding) : await broker.status(brokerBinding);
+        if (firstAttempt) {
+          try { settlement = await broker.run(startBinding); }
+          catch (cause) {
+            if (cause?.code !== 'gpu_acquire_refused' || cause.leaseCreated !== false || cause.jobId !== state.batchId)
+              throw cause;
+            const startFailure = { code: cause.code, message: cause.message, jobId: state.batchId, leaseCreated: false };
+            await save({ ...state, startFailure });
+            return { blocked: true, error: startFailure };
+          }
+        } else settlement = await broker.status(brokerBinding);
         // A first start that resolves without a receipt is an unconfirmed start, never a pending
         // workflow: only a saved admission may be reconciled later by status.
         if (firstAttempt && settlement == null)
@@ -309,8 +347,23 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
           restore: settlement.restore,
         };
       }
+      // A detached start owns the final readback too. A later status call remains cancellable.
+      const result = await readOutcomes(state, settlement, files, detectAsrOmissions, firstAttempt ? undefined : context?.signal);
+      await save({ ...state, phase: 'settled', startFailure: undefined, terminalFiles: settlement.files });
+      return result;
+    },
+
+    clientFor: (file, workflow, context, options) => boundClient(file, workflow, context, options),
+    async readOmissions(file, workflow, context, options) {
+      const client = await boundClient(file, workflow, context, undefined, true);
+      return client.readOmissions(options, workflow.detectAsrOmissions);
+    },
+  };
+
+  // Both paths reach here only after verifyTerminal checked the owner, plan, host and journal.
+  async function readOutcomes(state, settlement, files, detectAsrOmissions, signal) {
       const outcomes = [];
-      for (const file of settlement.files) {
+      for (const [index, file] of settlement.files.entries()) {
         if (interruptedJob(file)) {
           outcomes.push(unfinishedFile(file.mediaPath));
           continue;
@@ -322,8 +375,10 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
           } });
           continue;
         }
-        const client = await connectDraft({ batchId: state.batchId, binding: state.binding, file, signal: context?.signal });
+        const client = await connectDraft({ batchId: state.batchId, binding: state.binding, file, signal });
         const draft = await client.readDraft({ jobId: file.jobId, revision: file.draftRevision });
+        // The document is the receipt of the language Whisper detected from speech for a plan file that named none.
+        const detected = state.plan.files[index].sourceLanguage === undefined && /^[a-z]{2}$/.test(draft.sourceLanguage ?? '');
         let omissions;
         if (detectAsrOmissions !== undefined) {
           const job = await client.getJob(file.jobId, { operation: 'recognition.start' });
@@ -335,6 +390,7 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
         }
         outcomes.push({
           mediaPath: file.mediaPath,
+          ...(detected ? { detectedSourceLanguage: draft.sourceLanguage } : {}),
           ...(omissions === undefined ? {} : { omissionDetection: omissions }),
           draft: {
             jobId: file.jobId, documentId: file.documentId, revision: file.draftRevision, totalCount: file.cueCount,
@@ -347,16 +403,8 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       }
       // The worker runs approved sources in order. After verified interruption only the attested prefix is usable.
       for (const file of files.slice(settlement.files.length)) outcomes.push(unfinishedFile(file.mediaPath));
-      await save({ ...state, phase: 'settled', startFailure: undefined, terminalFiles: settlement.files });
       return { files: outcomes, cleanup: settlement.cleanup, restore: settlement.restore };
-    },
-
-    clientFor,
-    async readOmissions(file, workflow, context, options) {
-      const client = await clientFor(file, workflow, context);
-      return client.readOmissions(options, workflow.detectAsrOmissions);
-    },
-  };
+  }
 }
 
 const draftOperations = new Map([

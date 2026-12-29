@@ -51,6 +51,43 @@ test('registers only the high-level bridge interface and trusts session/model fr
   assert.equal(JSON.parse((await start.execute(args, context)).content).native, undefined);
 });
 
+test('339: status exposes explicit workflow controls with native session only', async () => {
+  const tools = new Map();
+  setupBridge({ location:{directory:process.cwd()}, session:{hook(){}},
+    tool:{transform:fn=>fn({add:tool=>tools.set(tool.name,tool)})} },
+  {loadController:async()=>({status:(input,ctx)=>({input,holder:ctx.sessionID})})});
+  const status = tools.get('llplayer_bridge_status');
+  const {properties,required,additionalProperties} = status.input;
+  assert.deepEqual(required,[]);
+  assert.equal(additionalProperties,false);
+  assert.equal(properties.sessionID,undefined);
+  assert.deepEqual(properties.action.enum,['find','resume','pause','redo']);
+  const workflowId='1fb57420-d66d-4bef-bf2b-d0b4fe172728', expectedVersion='a'.repeat(64);
+  for (const input of [{workflowId},{action:'find',mediaPath:'S:/course/test.mp4'},
+    {action:'resume',workflowId,expectedVersion},{action:'pause',workflowId,expectedVersion},
+    {action:'redo',workflowId,expectedVersion,draftId:'5195d061-20ed-42f1-b139-caa74284241a'}]) {
+    for (const key of Object.keys(input)) assert.ok(properties[key]);
+    assert.deepEqual(JSON.parse((await status.execute(input,{sessionID:'ses_new'})).content),{input,holder:'ses_new'});
+  }
+});
+
+test('optional review frame is a separate image part only on the local vision route', async () => {
+  const tools=new Map(), hooks=new Map();
+  const context={sessionID:'ses_test',agent:'general'};
+  setupBridge({location:{directory:process.cwd()},session:{hook:(name,fn)=>hooks.set(name,fn)},
+    tool:{transform:fn=>fn({add:t=>tools.set(t.name,t)})}},
+    {loadController:async()=>({review:()=>({revision:'abc',frame:{atMs:10,png:'data'}})})});
+  const review=tools.get('llplayer_bridge_review');
+  assert.ok(review.input.properties.frameCueId);
+  assert.equal(review.input.properties.frameCrop.additionalProperties, false);
+  await assert.rejects(review.execute({frameCueId:'id'},context),/local/);
+  hooks.get('http.response')({...context,kind:'primary',model:{providerID:'strata',id:'fixture'},
+    request:{url:'http://127.0.0.1:1236/v1/chat/completions'},response:{ok:true}});
+  const answer=await review.execute({frameCueId:'id'},context);
+  assert.deepEqual(JSON.parse(answer.content[0].text),{revision:'abc',frame:{atMs:10}});
+  assert.deepEqual(answer.content[1],{type:'file',mime:'image/png',uri:'data:image/png;base64,data'});
+});
+
 test('returns actionable page validation details from the tool boundary', async () => {
   const tools = new Map();
   const details = { offset: 16, missing: [18], extra: [20], empty: [17] };
@@ -63,6 +100,36 @@ test('returns actionable page validation details from the tool boundary', async 
   const answer = await tools.get('llplayer_bridge_submit').execute({}, { sessionID: 'ses_test' });
   assert.deepEqual(JSON.parse(answer.content),
     { error: { code: 'invalid_translation_page', message: 'Fill the specified translations', details } });
+});
+
+test('review exposes bounded preflight decisions; confirm and correct return structured quality failures', async () => {
+  const tools=new Map();
+  const failure={code:'subtitle_quality_review_required',message:'Read the pending text.',details:{ready:false,issues:[{issue:'unread_text',offset:0}]}};
+  const refuse=()=>{throw Object.assign(new Error(failure.message),failure);};
+  setupBridge({location:{directory:process.cwd()},session:{hook(){}},permission:{async assert(){}},
+    tool:{transform:fn=>fn({add:t=>tools.set(t.name,t)})}},
+    {loadController:async()=>({confirm:refuse,correct:refuse,review:args=>args})});
+  const review=tools.get('llplayer_bridge_review');
+  assert.equal(review.input.properties.preflight.type,'boolean');
+  assert.equal(review.input.properties.through.type,'integer');
+  assert.equal(review.input.required.includes('through'),false);
+  const probe=review.input.properties.probe;
+  assert.deepEqual(probe.required,['id','receiptId']);
+  assert.equal(probe.properties.receiptId.format,'uuid');
+  assert.equal(probe.additionalProperties,false);
+  const decisions=review.input.properties.decisions;
+  assert.equal(decisions.maxItems,8);
+  assert.equal(decisions.items.additionalProperties,false);
+  assert.equal(decisions.items.properties.receiptId.format,'uuid');
+  assert.equal(decisions.items.properties.sourceQuote.maxLength,180);
+  const args={workflowId:'6ebecbc1-3c93-4986-8b33-266a99357a41',draftId:'6ebecbc1-3c93-4986-8b33-266a99357a42',
+    expectedRevision:'a'.repeat(64)};
+  const ctx={sessionID:'ses_owner',agent:'general',messageID:'msg_approve',id:'call_test'};
+  for (const action of ['confirm','correct']) {
+    const input=action==='confirm'?args:{...args,expectedOutputSha256:'b'.repeat(64)};
+    const answer=await tools.get('llplayer_bridge_'+action).execute(input,ctx);
+    assert.deepEqual(JSON.parse(answer.content).error,failure);
+  }
 });
 
 test('returns the subtitle language finding from the confirmation tool as structured data', async () => {
@@ -110,7 +177,7 @@ test('published correction checks native approval for this call before invoking 
 const child = 'ses_child';
 const parent = 'ses_parent';
 const strataModel = 'qwen3.8-flash-next-unsloth-ud-q4_k_xl';
-const fable = 'broker-worker/qwen3.8-27b-turbo-fable-cold-fusion-735-882-heretic-uncensored-neo-coder-max-mtp';
+const otherModel = 'fixture/other-model';
 const delegation = (sessionID, model) => ({
   type: 'tool', name: 'subagent', state: { status: 'completed', input: model === undefined ? {} : { model },
     metadata: { sessionID } },
@@ -158,9 +225,9 @@ function modelFixture({ childSession = true, selected = { providerID: 'strata', 
   };
 }
 
-test('rejects Strata on CPU and status-driven GPU when the latest native delegation requested Fable for that child', async () => {
+test('rejects Strata on CPU and status-driven GPU when the latest native delegation requested a different model for that child', async () => {
   const fixture = modelFixture({ parentContent: [
-    delegation(child, 'strata/' + strataModel), delegation(child, fable),
+    delegation(child, 'strata/' + strataModel), delegation(child, otherModel),
     delegation('ses_sibling', 'strata/' + strataModel), { type: 'text', text: 'Requested Strata' },
     { ...delegation(child, 'strata/' + strataModel), executed: true },
   ] });
@@ -231,7 +298,7 @@ test('status retries a blocked workflow only after the native provider and model
       checkMedia: async () => {},
     }) },
   });
-  const fixture = modelFixture({ controller, parentContent: [delegation(child, fable)] });
+  const fixture = modelFixture({ controller, parentContent: [delegation(child, otherModel)] });
   fixture.request();
   fixture.respond();
 
@@ -249,7 +316,7 @@ test('status retries a blocked workflow only after the native provider and model
   assert.equal(connects, 0);
   assert.equal(starts, 0);
 
-  const [providerID, id] = fable.split('/');
+  const [providerID, id] = otherModel.split('/');
   const matching = { ...fixture.observed, model: { providerID, id } };
   fixture.request(matching);
   fixture.respond(matching);
@@ -275,7 +342,7 @@ test('a newer pending follow-up cannot reuse an older completed receipt from the
   const fixture = modelFixture({ parentContent: [
     delegation(child, 'strata/' + strataModel),
     { type: 'tool', name: 'subagent', state: { status: 'running',
-      input: { sessionID: child, model: fable }, metadata: {} } },
+      input: { sessionID: child, model: otherModel }, metadata: {} } },
   ] });
   fixture.request();
   fixture.respond();

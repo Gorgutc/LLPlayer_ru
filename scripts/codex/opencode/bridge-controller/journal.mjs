@@ -71,11 +71,15 @@ export function createWorkflowStore(directory) {
     return next(0);
   }
 
-  async function* legacyWorkflows() {
-    for (const entry of await readdir(root, { withFileTypes: true })) {
+  async function* legacyWorkflows(includeCurrent = false) {
+    let entries;
+    try { entries = await readdir(root, { withFileTypes: true }); }
+    catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    for (const entry of entries) {
       if (!entry.isFile() || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json$/.test(entry.name)) continue;
       const workflow = await read(entry.name.slice(0, -5));
-      if (workflow && workflow.mediaClaimVersion === undefined) yield workflow;
+      if (workflow?.workflowId === entry.name.slice(0, -5) &&
+        (includeCurrent || workflow.mediaClaimVersion === undefined)) yield workflow;
     }
   }
 

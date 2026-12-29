@@ -33,7 +33,7 @@ function within(root, candidate) {
 function parseWindow([media, from, to, language, stream, ...extra]) {
   requireValue(typeof media === 'string' && isAbsolute(media) && numeric.test(from) && numeric.test(to) &&
     /^(?:auto|[a-z]{2})$/.test(language) && (stream === undefined || /^\d+$/.test(stream)) && !extra.length,
-  'Usage: node recheck-window.mjs <absolute original> <startSeconds> <endSeconds> <language|auto> [audioStreamIndex]');
+  'Usage: node recheck-window.mjs <absolute media> <startSeconds> <endSeconds> <language|auto> [audioStreamIndex] [--test]');
   const start = Number(from);
   const end = Number(to);
   const streamIndex = stream === undefined ? undefined : Number(stream);
@@ -114,7 +114,8 @@ function absoluteSegments(raw, start, end) {
 }
 
 export async function recheckWindow(argv, { settingsPath = installedSettings, run = execute } = {}) {
-  const requested = parseWindow(argv);
+  const test = argv.at(-1) === '--test';
+  const requested = parseWindow(test ? argv.slice(0,-1) : argv);
   const settings = parseJson(await readFile(settingsPath));
   requireValue(Array.isArray(settings.mediaRoots) && settings.mediaRoots.length > 0 &&
     Array.isArray(settings.testMediaRoots ?? []), 'Invalid local bridge media policy');
@@ -122,8 +123,8 @@ export async function recheckWindow(argv, { settingsPath = installedSettings, ru
   const testRoots = await Promise.all((settings.testMediaRoots ?? []).map(path => physical(path, 'directory')));
   const mediaPath = await physical(requested.media, 'file');
   requireValue(relative(resolve(requested.media), mediaPath) === '' &&
-    roots.some(root => within(root, mediaPath)) && !testRoots.some(root => within(root, mediaPath)),
-  'Use the exact original media under a configured media root');
+    roots.some(root => within(root, mediaPath)) && testRoots.some(root => within(root, mediaPath)) === test,
+  'Use the exact original under a configured media root. Use --test only with a configured test clip.');
 
   const cpuDirectory = await physical(settings.cpu?.configDirectory, 'directory');
   const profileRaw = await readFile(join(cpuDirectory, 'LLPlayer.Recognition.json'));
@@ -149,7 +150,8 @@ export async function recheckWindow(argv, { settingsPath = installedSettings, ru
   const rechecks = join(state, 'asr-recheck');
   await mkdir(rechecks, { recursive: true });
   requireValue(relative(rechecks, await realpath(rechecks)) === '', 'The recheck directory must be physical');
-  const outputDirectory = join(rechecks, randomUUID());
+  const receiptId = randomUUID();
+  const outputDirectory = join(rechecks, receiptId);
   await mkdir(outputDirectory);
   const windowPath = join(outputDirectory, 'window.wav');
   const rawJsonPath = join(outputDirectory, 'window.json');
@@ -174,7 +176,7 @@ export async function recheckWindow(argv, { settingsPath = installedSettings, ru
   const rawJson = await readFile(rawJsonPath);
   const raw = parseJson(rawJson);
   const result = {
-    kind: 'recognition-candidate', mediaPath, sourceSha256, streamIndex,
+    kind: 'recognition-candidate', receiptId, purpose: test ? 'test' : 'final', mediaPath, sourceSha256, streamIndex,
     windowStartSeconds: requested.start, windowEndSeconds: requested.end, language: raw.language ?? null,
     profileSha256: sha(profileRaw), nativeArgs: args, rawJsonSha256: sha(rawJson),
     segments: absoluteSegments(raw, requested.start, requested.end), outputDirectory, rawJsonPath, receiptPath,

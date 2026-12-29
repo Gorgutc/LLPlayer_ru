@@ -75,7 +75,7 @@ async function fixture(testContext) {
   const calls = []; const spawns = []; const stops = [];
   const state = { pid: 3412, instanceId, active: false, reusedPid: null, identityReady: true, brokerBusy: false,
     crashBeforePid: false, jobs: [], sessions: [], stateFails: false, stateOwner: null,
-    keepEngineStale: false, refuseStop: false, stopExits: true, engineDelayMs: 0 };
+    keepEngineStale: false, keepJobs: false, refuseStop: false, stopExits: true };
   const binding = () => ({ apiVersion: 1, profileId: 'default', instanceId: state.instanceId, processId: state.pid,
     configDirectory, address: 'http://127.0.0.1:12321', credential: 'a'.repeat(64) });
   let lock = Promise.resolve();
@@ -93,13 +93,10 @@ async function fixture(testContext) {
     async launch(worker) {
       spawns.push(worker);
       state.active = true;
-      state.jobs = [];
+      state.jobs = state.keepJobs ? state.jobs : [];
       state.sessions = [];
       await writeJson(discovery, binding());
-      if (!state.keepEngineStale) {
-        if (state.engineDelayMs > 0) setTimeout(() => void writeFile(engineLog, ''), state.engineDelayMs);
-        else await writeFile(engineLog, '');
-      }
+      if (!state.keepEngineStale) await writeFile(engineLog, '');
       if (state.crashBeforePid) throw new Error('spawn outcome unknown');
       return state.pid;
     },
@@ -117,6 +114,10 @@ async function fixture(testContext) {
       assert.match(url, /^http:\/\/127\.0\.0\.1:12321\/v1\//);
       assert.equal(init.redirect, 'error');
       assert.equal(init.headers.authorization, 'Bearer ' + 'a'.repeat(64));
+      if (url.endsWith('/capabilities?profileId=default'))
+        return Response.json({ operations: ['recognition.start', 'recognition.omissions.read'].map(id => ({
+          operation: { id }, available: true, supported: true, inputSchema: { properties: { detectAsrOmissions: {} } },
+        })) });
       if (url.endsWith('/identity')) {
         if (!state.identityReady) return Response.json({}, { status: 409 });
         return Response.json({ apiVersion: 1, instanceId: state.instanceId, processId: state.pid, stateDirectory });
@@ -271,7 +272,7 @@ test('provision persists an exact immutable plan and reuses one attested dedicat
   assert.equal(first.binding.instanceId, instanceId);
   assert.deepEqual(first.binding, second.binding);
   assert.equal(first.binding.credential, undefined);
-  assert.deepEqual(first.plan, { schema: 1, batchId, targetLanguage: 'ru', files: f.files });
+  assert.deepEqual(first.plan, { schema: 3, batchId, targetLanguage: 'ru', files: f.files });
   const actual = await readFile(join(f.plans, batchId + '.json'));
   assert.equal(first.planSha256, sha(actual));
   assert.equal(first.planDigest, sha(JSON.stringify(first.plan)));
@@ -281,12 +282,12 @@ test('provision persists an exact immutable plan and reuses one attested dedicat
   await assert.rejects(request('/v1/stop', {}), /outside/i);
 });
 
-test('provision stores Boolean omission intent in the immutable v2 plan and allows owned suggestion reads', async t => {
+test('provision stores Boolean omission intent in the immutable v3 plan and allows owned suggestion reads', async t => {
   const f = await fixture(t);
   const provisioning = f.provision();
   const base = { batchId, targetLanguage: 'ru', files: f.files };
   const prepared = await provisioning.prepare({ ...base, detectAsrOmissions: false });
-  assert.deepEqual(prepared.plan, { schema: 2, batchId, targetLanguage: 'ru', detectAsrOmissions: false, files: f.files });
+  assert.deepEqual(prepared.plan, { schema: 3, batchId, targetLanguage: 'ru', detectAsrOmissions: false, files: f.files });
   assert.equal(prepared.planDigest, sha(JSON.stringify(prepared.plan)));
   await assert.rejects(provisioning.prepare({ ...base, detectAsrOmissions: true }), /immutable Whisper plan differs/);
   await assert.rejects(provisioning.prepare({ ...base, detectAsrOmissions: 'false' }), /boolean/);
@@ -295,6 +296,28 @@ test('provision stores Boolean omission intent in the immutable v2 plan and allo
     arguments: { jobId: requestId, offset: 0, limit: 1 } };
   await request('/v1/operations', body);
   await assert.rejects(request('/v1/operations', { ...body, scope: { profileId: 'foreign' } }), /outside/);
+});
+
+test('provision writes a v3 plan file without a language only for a source without a track tag', async t => {
+  const f = await fixture(t);
+  const [{ mediaPath, streamIndex, sourceRevision }] = f.files;
+  const untagged = { mediaPath, streamIndex, sourceRevision, requestId };
+  const provisioning = f.provision();
+  const planFor = (id, file, detectAsrOmissions) => provisioning.prepare({ batchId: id, targetLanguage: 'ru', detectAsrOmissions, files: [file] });
+  // The profile language of an untagged source never reaches the plan, whether or not the route still names it.
+  for (const [id, file] of [[batchId, { ...untagged, sourceLanguageTagged: false }],
+    [otherBatch, { ...untagged, sourceLanguage: 'en', sourceLanguageTagged: false }]]) {
+    const { plan } = await planFor(id, file, true);
+    assert.deepEqual(plan, { schema: 3, batchId: id, targetLanguage: 'ru', detectAsrOmissions: true, files: [untagged] });
+    assert.deepEqual(Object.keys(plan), ['schema', 'batchId', 'targetLanguage', 'detectAsrOmissions', 'files']);
+    assert.deepEqual(Object.keys(plan.files[0]), ['mediaPath', 'streamIndex', 'sourceRevision', 'requestId']);
+    assert.deepEqual(JSON.parse(await readFile(join(f.plans, id + '.json'))), plan);
+  }
+  const { plan } = await planFor(thirdBatch, { ...untagged, sourceLanguage: 'en', sourceLanguageTagged: true });
+  assert.deepEqual(plan, { schema: 3, batchId: thirdBatch, targetLanguage: 'ru', files: [{ ...untagged, sourceLanguage: 'en' }] });
+  assert.deepEqual(Object.keys(plan.files[0]), ['mediaPath', 'streamIndex', 'sourceLanguage', 'sourceRevision', 'requestId']);
+  // Without the flag a file still has to name its language.
+  await assert.rejects(planFor(thirdBatch, untagged), /not been verified/);
 });
 
 test('prepares no host for a changed source or a modified Desktop payload', async t => {
@@ -324,6 +347,11 @@ test('no registry means existing dedicated discovery is foreign, even if its add
   await assert.rejects(prepare(f), /discovery.*controller/i);
   assert.equal(f.calls.length, 0);
   assert.equal(f.spawns.length, 0);
+  // A live PID behind a descriptor of another profile is foreign as well.
+  f.state.active = true;
+  await writeJson(f.discovery, { ...f.binding(), configDirectory: join(f.stateRoot, 'foreign-config') });
+  await assert.rejects(prepare(f), /discovery.*controller/i);
+  assert.deepEqual([f.calls.length, f.spawns.length, f.stops.length], [0, 0, 0]);
 });
 
 test('an established launch resumes with its persisted PID and never replaces a substituted binding', async t => {
@@ -405,26 +433,28 @@ test('a fresh idle host is reused without a watchdog stop', async t => {
   assert.ok(await planExists(f, otherBatch));
 });
 
-test('a just-launched host may still be starting its engine without a watchdog restart', async t => {
+test('a fresh launch whose engine log stays old becomes ready without waiting', async t => {
   const f = await fixture(t);
-  f.state.engineDelayMs = 25;
+  f.state.keepEngineStale = true;
+  // Bounds a module that still waits for the log; the readiness itself must not wait at all.
+  f.options.startupDeadlineMs = 1000;
+  let waits = 0;
+  f.options.wait = async () => { waits++; };
   const prepared = await prepare(f);
-  assert.equal(f.spawns.length, 1);
-  assert.deepEqual(f.stops, []);
   assert.equal(prepared.binding.instanceId, instanceId);
   assert.ok(await planExists(f, batchId));
+  assert.deepEqual([f.spawns.length, f.stops.length, waits], [1, 0, 0]);
 });
 
-test('a stale engine log on a live host is stopped and relaunched once before the plan exists', async t => {
+test('a live idle host with a stale engine log is reused without a watchdog stop', async t => {
   const f = await fixture(t);
   f.options.readProcessImage = async pid => pid === f.state.pid ? f.executable : undefined;
-  await prepare(f);
-  assert.equal(f.spawns.length, 1);
+  const first = await prepare(f);
   await utimes(f.engineLog, stale, stale);
   const next = await prepare(f, otherBatch);
-  assert.deepEqual(f.stops, [f.state.pid]);
-  assert.equal(f.spawns.length, 2);
-  assert.equal(next.binding.instanceId, instanceId);
+  assert.equal(f.spawns.length, 1);
+  assert.deepEqual(f.stops, []);
+  assert.equal(next.binding.instanceId, first.binding.instanceId);
   assert.ok(await planExists(f, otherBatch));
 });
 
@@ -463,11 +493,22 @@ test('a host that cannot answer its job store probe fails closed without a kill'
   await assert.rejects(planExists(f, batchId), { code: 'ENOENT' });
 });
 
+test('a host without omission capabilities fails closed and is never recorded as ready', async t => {
+  const f = await fixture(t);
+  const respond = f.options.fetchImpl;
+  f.options.fetchImpl = (url, init) => url.includes('/capabilities') ? Response.json({ operations: [] }) : respond(url, init);
+  await assert.rejects(prepare(f), error => error.code === 'gpu_control_host_unready' &&
+    error.restartable === false && /did not answer its readiness probe/.test(error.message));
+  assert.deepEqual(f.stops, []);
+  await assert.rejects(planExists(f, batchId), { code: 'ENOENT' });
+  assert.equal(JSON.parse(await readFile(registryOf(f), 'utf8')).phase, 'starting');
+});
+
 test('a refused watchdog stop fails closed without an orphan plan or batch journal', async t => {
   const f = await fixture(t);
   f.options.readProcessImage = async pid => pid === f.state.pid ? f.executable : undefined;
   await prepare(f);
-  await utimes(f.engineLog, stale, stale);
+  f.state.jobs = [{ status: 'awaitingCleanup' }];
   f.state.refuseStop = true;
   await assert.rejects(prepare(f, otherBatch),
     error => error.code === 'gpu_control_host_unready' && error.retryable === true);
@@ -477,13 +518,12 @@ test('a refused watchdog stop fails closed without an orphan plan or batch journ
   await assert.rejects(readFile(join(f.batches, otherBatch + '.json')), { code: 'ENOENT' });
 });
 
-test('a host that stays stale after its one restart fails closed before any plan', async t => {
+test('a host that stays parked after its one restart fails closed before any plan', async t => {
   const f = await fixture(t);
   f.options.readProcessImage = async pid => pid === f.state.pid ? f.executable : undefined;
-  f.options.startupDeadlineMs = 150;
   await prepare(f);
-  await utimes(f.engineLog, stale, stale);
-  f.state.keepEngineStale = true;
+  f.state.jobs = [{ status: 'awaitingCleanup' }];
+  f.state.keepJobs = true;
   await assert.rejects(prepare(f, otherBatch),
     error => error.code === 'gpu_control_host_unready' && error.retryable === true);
   assert.deepEqual(f.stops, [f.state.pid]);
@@ -545,6 +585,23 @@ test('a stale reboot registry rebinds to the live idle host without a restart', 
   assert.ok(await planExists(f, thirdBatch));
 });
 
+test('a starting registry with a live idle host and an old engine log is adopted without a stop or relaunch', async t => {
+  const f = await fixture(t);
+  f.state.active = true;
+  f.state.jobs = [{ status: 'interrupted' }, { status: 'cancelled' }];
+  await writeJson(f.discovery, f.binding());
+  await writeJson(registryOf(f), await staleRegistry(f, { phase: 'starting', instanceId: undefined,
+    configDirectory: f.configDirectory, stateDirectory: f.stateDirectory, processId: f.state.pid }));
+  const prepared = await prepare(f);
+  assert.equal(prepared.binding.instanceId, instanceId);
+  assert.equal(prepared.binding.processId, f.state.pid);
+  const registry = JSON.parse(await readFile(registryOf(f), 'utf8'));
+  assert.equal(registry.phase, 'ready');
+  assert.equal(typeof registry.adoptedAt, 'string');
+  assert.ok(await planExists(f, batchId));
+  assert.deepEqual([f.spawns, f.stops], [[], []]);
+});
+
 test('an old registry without a recorded instance or build is rebound from the live host', async t => {
   const f = await fixture(t);
   const first = await prepare(f);
@@ -560,6 +617,28 @@ test('an old registry without a recorded instance or build is rebound from the l
   const rebound = JSON.parse(await readFile(registry, 'utf8'));
   assert.equal(rebound.binarySha256, sha('broker-only worker executable'));
   assert.equal(rebound.instanceId, instanceId);
+});
+
+test('a lost registry is rebuilt from the live idle host without a launch or a stop', async t => {
+  const f = await fixture(t);
+  f.state.active = true;
+  f.state.jobs = [{ status: 'running' }];
+  await writeJson(f.discovery, f.binding());
+  f.options.readProcessImage = async () => f.executable;
+  // A busy host is not adopted: it is neither published nor stopped.
+  await assert.rejects(prepare(f), error => error.code === 'gpu_control_host_unready' && error.restartable === false &&
+    /Another dedicated Whisper batch still owns/.test(error.message));
+  await assert.rejects(readFile(registryOf(f)), { code: 'ENOENT' });
+  await assert.rejects(planExists(f, batchId), { code: 'ENOENT' });
+  f.state.jobs = [{ status: 'interrupted' }, { status: 'cancelled' }];
+  assert.equal((await prepare(f)).binding.instanceId, instanceId);
+  const registry = JSON.parse(await readFile(registryOf(f), 'utf8'));
+  assert.equal(registry.phase, 'ready');
+  assert.equal(registry.processId, f.state.pid);
+  assert.equal(registry.instanceId, instanceId);
+  assert.equal(typeof registry.adoptedAt, 'string');
+  assert.ok(await planExists(f, batchId));
+  assert.deepEqual([f.spawns, f.stops], [[], []]);
 });
 
 test('a matching live registry is never rewritten', async t => {
