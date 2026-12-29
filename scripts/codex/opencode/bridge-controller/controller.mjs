@@ -1,9 +1,11 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import os from 'node:os';
-import { isAbsolute, normalize, parse } from 'node:path';
+import { dirname, isAbsolute, join, normalize, parse } from 'node:path';
 import { createTranslationPage, resolveTranslationPage } from './translation-pages.mjs';
-import { editReview, prepareReview, requireBoundedReviewText, requireLanguageReview, reviewPage, validateApprovedReview } from './review.mjs';
+import { compileGlossary, editReview, mergeMicroCues, prepareReview, requireBoundedReviewText, requireLanguageReview, requireReleaseLimits, reviewPage, sourceFor, validateApprovedReview } from './review.mjs';
 import { finishReviewedSrt, publishReviewedSrt, verifyPublishedSrt } from './review-publication.mjs';
+import { preflight, probeSpeech, recordOmissions, recordTextPage, requireQuality, resolveItems, reviewCursor } from './quality.mjs';
 
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const sourceHash = /^[0-9a-f]{64}$/i;
@@ -33,6 +35,20 @@ function outputPath(mediaPath) {
   return source.dir + (source.dir.endsWith(separator) ? '' : separator) + source.name + '.ru.srt';
 }
 
+// The course glossary sits beside the media. An invalid file stops admission before any compute runs.
+async function loadGlossary(mediaPath) {
+  let raw;
+  try { raw = await readFile(join(dirname(mediaPath), 'llplayer-glossary.json'), 'utf8'); }
+  catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
+  try {
+    const glossary = JSON.parse(raw);
+    compileGlossary(glossary);
+    return glossary;
+  } catch (error) {
+    throw Object.assign(Error(`llplayer-glossary.json beside the media is invalid: ${error.message}`), { code: 'glossary_invalid' });
+  }
+}
+
 function localAbsolutePath(path) {
   return typeof path === 'string' && isAbsolute(path) && !/[\x00-\x1f]/.test(path) &&
     (process.platform === 'win32' ? /^[a-z]:[\\/]/i.test(path) && !/[:*?"<>|]/.test(path.slice(2))
@@ -50,13 +66,16 @@ function mediaClaimKey(mediaPath) {
 
 function holdsMedia(workflow, file) {
   if (['completed', 'noSpeech'].includes(file.status)) return false;
+  if ((workflow.controlEpoch || workflow.mediaClaimed) && file.status === 'recognizing') return true;
+  if (!workflow.controlEpoch && file.status === 'needsReview' && file.error?.code === 'gpu_admission_unconfirmed' &&
+    workflow.routeState?.phase === 'settled') return false;
   if (file.status === 'needsReview' && !file.draftId) return false;
   // Both routes save the request before submitting recognition to the worker or broker.
   return !(file.status === 'recognizing' && workflow.status === 'blocked' && workflow.routeState == null);
 }
 
 function mediaConflict() {
-  return Object.assign(Error('Another bridge workflow may still own this source. Continue with its original OpenCode session and workflow ID.'), {
+  return Object.assign(Error('Another bridge workflow may own this source. Use status action=find with the original path or blocked workflow ID.'), {
     code: 'media_workflow_active', retryable: true,
   });
 }
@@ -99,8 +118,10 @@ function summary(workflow) {
     status: !workflow.recognized && workflow.status === 'blocked' && file.status === 'recognizing'
       ? 'blocked' : file.status,
     ...(file.draftId ? { draftId: file.draftId, cueCount: file.draft.totalCount, nextOffset: file.nextOffset } : {}),
+    ...(file.sourceSrt ? { sourceSrt: file.sourceSrt } : {}),
     ...(file.omissionDetection ? { omissionDetection: file.omissionDetection } : {}),
     ...(file.review ? { reviewRevision: file.review.revision, reviewCueCount: file.review.cues.length } : {}),
+    ...(file.review?.quality && file.status === 'completed' ? { quality: file.review.quality } : {}),
     ...(file.output ? { output: file.output } : {}),
     ...(file.error ? { error: file.error } : {}),
   }));
@@ -120,15 +141,16 @@ function summary(workflow) {
 }
 
 export function createBridgeController({
-  store, routes, inspectMedia, publish, verifySource, verifyExportReceipt, checkMissingOutput,
+  store, routes, inspectMedia, publish, verifySource, readFrame, readProbe, verifyExportReceipt, checkMissingOutput,
   publishReviewed = publishReviewedSrt, finishReviewed = finishReviewedSrt, verifyPublished = verifyPublishedSrt,
+  saveSourceSrt = null,
   identity = defaultIdentity,
 }) {
   let legacyMedia;
 
-  function page(workflow, file, offset) {
+  function page(workflow, file, offset, cues = sourceFor(file.draft, file.glossary)) {
     const result = createTranslationPage({ workflowId: workflow.workflowId, draftId: file.draftId, draftJobId: file.draft.jobId,
-      documentId: file.draft.documentId, revision: file.draft.revision, cues: file.draft.sourceCues,
+      documentId: file.draft.documentId, revision: file.draft.revision, cues,
       offset, pageSize: file.pageSize ?? normalPageSize, tokenKey: workflow.tokenKey });
     const size = () => Buffer.byteLength(JSON.stringify({ ...result.view, nextOffset: result.nextOffset }));
     const pageLimit = typeof workflow.detectAsrOmissions === 'boolean' ? maxPageBytes : maxPageBytes + 1024;
@@ -137,9 +159,21 @@ export function createBridgeController({
     return result;
   }
 
+  function prepareFirstPage(workflow, file) {
+    const cues = sourceFor(file.draft, file.glossary);
+    const largestCue = cues.reduce((largest, cue) =>
+      Math.max(largest, Buffer.byteLength(JSON.stringify(cue.text)) + 224), 0);
+    file.pageSize = Math.max(1, Math.min(normalPageSize, Math.floor((maxPageBytes - 512) / largestCue) - 2));
+    if (largestCue + 512 > maxPageBytes) {
+      Object.assign(file, { status: 'needsReview', error: { code: 'source_page_too_large',
+        message: 'One source cue exceeds the model-facing page limit' } });
+    } else page(workflow, file, 0, cues);
+  }
+
   function owned(workflow, id, context) {
     requireValue(workflow?.workflowId === id && workflow.sessionId === owningSession(context),
       'The requested bridge workflow is not available in this OpenCode session');
+    requireValue(!workflow.paused, 'The bridge workflow is paused; explicitly resume it first');
     return workflow;
   }
 
@@ -149,21 +183,30 @@ export function createBridgeController({
     return file;
   }
 
-  function reviewFor(file) {
+  function reviewFor(file, workflow) {
     return file.review ?? (file.status === 'completed' && file.output &&
-      prepareReview(file.draft, file.accepted, [file.draftId, file.output.sha256]));
+      prepareReview(file.draft, file.accepted, workflow.controlEpoch
+        ? [file.draftId, file.output.sha256, workflow.controlEpoch] : [file.draftId, file.output.sha256]));
   }
 
   function needsMediaRecovery(workflow) {
     return Boolean(workflow && !workflow.recognized && workflow.status === 'blocked' &&
-      workflow.error?.code === 'media_workflow_active' && workflow.files.length > 0 &&
-      workflow.files.every(file => file.status === 'recognizing'));
+      workflow.error?.code === 'media_workflow_active' && workflow.routeState == null &&
+      !workflow.controlEpoch && !workflow.mediaClaimed);
   }
 
   async function inWorkflow(workflowId, run, context) {
     requireValue(typeof workflowId === 'string' && idPattern.test(workflowId), 'A valid bridge workflow ID is required');
     if (context) owned(await store.read(workflowId), workflowId, context);
-    const result = await store.withLock(workflowId, run);
+    const result = await store.withLock(workflowId, async ({read, write}) => {
+      let active = true;
+      try {
+        return await run({read, write(value) {
+          requireValue(active, 'The workflow lock expired');
+          return write(value);
+        }});
+      } finally { active = false; }
+    });
     return result?.busy ? { workflowId, status: 'busy' } : result;
   }
 
@@ -222,54 +265,54 @@ export function createBridgeController({
   // Same policy for claim-time conflicts and startup cleanup.
   function stalePolicy(holder, file) {
     if (!holder || !file || !holdsMedia(holder, file)) return 'release';
-    if (holder.recognized && draftBearing(file) &&
-      (file.status === 'awaitingTranslation' || file.status === 'awaitingReview')) return 'adopt';
+    if (holder.paused || draftBearing(file) || file.status === 'publishing') return 'keep';
     // Real GPU/CPU work still owns its source. Unknown pending recognition also keeps it.
     if (file.status === 'recognizing') return 'keep';
     return 'release';
   }
 
-  // Transfers the existing draft-bearing workflow to the current session without
-  // touching its draft, revision, cue count or route state.
-  async function adoptHolder(holderId, path, context) {
-    const result = await store.withLock(holderId, async ({ read, write }) => {
-      const holder = await read();
-      if (holder?.workflowId !== holderId) return { release: true };
-      const file = holderFile(holder, path);
-      if (!file || !holdsMedia(holder, file)) return { release: true };
-      if (!(holder.recognized && draftBearing(file) &&
-        (file.status === 'awaitingTranslation' || file.status === 'awaitingReview'))) return { keep: true };
-      if (holder.sessionId !== context.sessionID) {
-        holder.adoptedFromSessionId = holder.sessionId;
-        holder.sessionId = context.sessionID;
-        holder.adoptedAt = new Date().toISOString();
-      }
-      await write(holder);
-      return { holder };
-    });
-    return result?.busy ? { keep: true } : result;
-  }
-
-  // A saved GPU admission may already be terminal in the broker while its journal
-  // still says "recognizing". Reconcile the exact recorded owner read-only; never
-  // use the caller session. A terminal batch releases the claim for a separate retry.
+  // A cancelled tool can outlive its session. Preserve a verified draft under its
+  // original owner; a lost response is not permission to run recognition again.
   // If the recorded owner is gone and the broker holds neither a record nor a batch
   // journal for the admission, no GPU work can own the source: the draft is kept,
   // the source becomes actionable and the claim is released below.
-  async function reconcileHolder(workflowId, matches, record = null) {
+  async function reconcileHolder(workflowId, matches, record = null, readyOnly = false) {
     const route = routes?.gpu;
     if (typeof route?.reconcile !== 'function') return null;
     const result = await store.withLock(workflowId, async ({ read, write }) => {
       const holder = await read();
-      if (holder?.workflowId !== workflowId || holder.compute !== 'gpu' || holder.recognized ||
+      if (holder?.workflowId !== workflowId || holder.paused || holder.controlEpoch || holder.compute !== 'gpu' || holder.recognized ||
         holder.routeState?.phase !== 'admission_pending') return null;
+      if (readyOnly && (holder.status !== 'blocked' || holder.sessionId !== record?.owner?.sessionId)) return null;
       const file = holder?.files?.find(item => typeof item.mediaPath === 'string' && matches(item));
       if (!file || !holdsMedia(holder, file)) return holder;
       let reconciled;
-      try { reconciled = await route.reconcile(holder); }
+      try { reconciled = await route.reconcile(holder, true); }
       catch { return null; }
+      // Keep the negative receipt for explicit retry, including across startup cleanup.
+      if (!reconciled?.settlement && holder.routeState.startFailure?.code === 'gpu_acquire_refused' &&
+        holder.routeState.startFailure.leaseCreated === false) return null;
       if (!reconciled?.settlement && !(reconciled?.unconfirmed === true && record &&
         ownerLiveness(record) !== 'alive' && file.status === 'recognizing')) return null;
+      const rows = reconciled.settlement?.files ?? [];
+      if (rows.some(row => row.status === 'awaitingTranslation' && row.cueCount !== 0)) {
+        // A mixed batch needs the original session and all its media locks.
+        if (holder.files.length !== 1 || holder.routeState.sessionId !== holder.sessionId ||
+          file.draftId || file.accepted?.length || file.status !== 'recognizing' ||
+          (record?.owner?.sessionId && record.owner.sessionId !== holder.sessionId)) return null;
+        try {
+          await verifySource(file, holder.purpose);
+          const result = await reconciled.readReady();
+          if (!result.files[0]?.draft || result.files.length !== 1) return null;
+          await acceptRecognition(holder, [file], result);
+        } catch { return null; }
+        holder.routeState = { ...holder.routeState, phase: 'settled', terminalFiles: rows, startFailure: undefined };
+        holder.error = undefined;
+        holder.status = summary(holder).status;
+        await write(holder);
+        return holder;
+      }
+      if (readyOnly) return null;
       const abandoned = !reconciled?.settlement;
       for (const item of holder.files) {
         if (item.status !== 'recognizing') continue;
@@ -295,7 +338,7 @@ export function createBridgeController({
     return result?.busy ? null : result;
   }
 
-  async function claimMedia(workflow, files, prepare, context, { adopt = true } = {}) {
+  async function claimMedia(workflow, files, prepare, context, { adopt = true, transfer = false } = {}) {
     const sources = new Map(files.map(file => [mediaClaimKey(file.mediaPath), keyPath(file.mediaPath)]));
     let adopted = null;
     const result = await store.withLocks([...sources.keys()], async locked => {
@@ -311,30 +354,18 @@ export function createBridgeController({
           if (!idPattern.test(previous.workflowId ?? '')) throw mediaConflict();
           let holder = await store.read(previous.workflowId);
           let file = holderFile(holder, path);
+          if (transfer && (holder?.workflowId !== previous.workflowId || !file || holdsMedia(holder, file))) throw mediaConflict();
           if (holder?.workflowId !== previous.workflowId || !file || holdsMedia(holder, file)) {
             holder = await reconcileHolder(previous.workflowId,
               item => keyPath(item.mediaPath) === path, previous) ?? holder;
             file = holderFile(holder, path);
           }
           if (holder?.workflowId === previous.workflowId && file && holdsMedia(holder, file)) {
-            const liveness = ownerLiveness(previous);
-            // Re-entering with the same session after adoption is idempotent.
-            const sameSession = previous.owner?.sessionId === context?.sessionID;
-            if (liveness === 'alive' && !sameSession) throw mediaConflict();
-            const policy = stalePolicy(holder, file);
-            if (policy === 'keep') throw mediaConflict();
-            if (policy === 'adopt') {
-              // One media file transfers as one workflow. Mixed batches stay a manual conflict.
-              if (!adopt || sources.size !== 1) throw mediaConflict();
-              const adoption = await adoptHolder(previous.workflowId, path, context);
-              if (adoption?.holder) {
-                adopted = adoption.holder;
-                desired.set(path, { record, workflowId: adoption.holder.workflowId, ownerSessionId: context.sessionID });
-                continue;
-              }
-              if (adoption?.keep) throw mediaConflict();
-              // The holder no longer holds it: take the released claim below.
-            }
+            // Start may rediscover its own transferred draft, never take another session's.
+            if (!adopt || sources.size !== 1 || holder.sessionId !== context?.sessionID ||
+              holder.paused || !holder.recognized || !draftBearing(file)) throw mediaConflict();
+            adopted = holder;
+            continue;
           }
         }
         desired.set(path, { record, workflowId: workflow.workflowId, ownerSessionId: workflow.sessionId });
@@ -350,7 +381,7 @@ export function createBridgeController({
             let previous = await store.read(id);
             const held = () => previous?.files?.some(file =>
               typeof file.mediaPath === 'string' && keyPath(file.mediaPath) === path && holdsMedia(previous, file));
-            if (held()) previous = await reconcileHolder(id,
+            if (!transfer && held()) previous = await reconcileHolder(id,
               item => keyPath(item.mediaPath) === path) ?? previous;
             if (held()) throw mediaConflict();
           }
@@ -367,7 +398,7 @@ export function createBridgeController({
     return result?.adopted ?? null;
   }
 
-  async function verifiedStatus(workflow) {
+  async function verifiedStatus(workflow, includeCursor = false) {
     const files = [];
     for (const file of workflow.files) {
       if (file.status === 'completed') {
@@ -380,10 +411,138 @@ export function createBridgeController({
       }
       files.push(file);
     }
-    return summary({ ...workflow, files });
+    const result = summary({ ...workflow, files });
+    if (includeCursor) {
+      for (const [i,file] of files.entries()) {
+        if (file.review && ['awaitingReview','needsReview'].includes(file.status))
+          result.files[i].reviewCursor = reviewCursor(file.review);
+      }
+    }
+    return result;
   }
 
-  async function beginOrRestore(workflow, read, write, context) {
+  async function locate(mediaPath, sourceRevision) {
+    requireValue(localAbsolutePath(mediaPath) && mediaPath.length < 1000, 'Use the absolute original media path');
+    const path = keyPath(mediaPath);
+    const claim = await store.read(mediaClaimKey(path));
+    const matches = workflow => {
+      const file = holderFile(workflow, path);
+      return file && sourceHash.test(file.sourceRevision) && (!sourceRevision || sourceRevision === file.sourceRevision) &&
+        (holdsMedia(workflow, file) || draftBearing(file));
+    };
+    if (claim) {
+      requireValue(idPattern.test(claim.workflowId), 'Invalid media claim');
+      const holder = await store.read(claim.workflowId);
+      if (holder?.workflowId === claim.workflowId && matches(holder)) return holder.workflowId;
+    }
+    // Pre-claim journals and completed outputs may have no index after cleanup.
+    const active = [], finished = [];
+    for await (const workflow of store.legacyWorkflows(true)) {
+      if (!Array.isArray(workflow.files) || !matches(workflow)) continue;
+      (holdsMedia(workflow, holderFile(workflow, path)) ? active : finished).push(workflow.workflowId);
+    }
+    const ids = active.length ? active : finished;
+    requireValue(ids.length <= 1, 'Multiple workflows match; use the exact holder workflowId');
+    return ids[0];
+  }
+
+  const version = workflow => createHash('sha256').update(JSON.stringify(workflow)).digest('hex');
+
+  async function control({ action, workflowId, mediaPath, expectedVersion, draftId }, context) {
+    const sessionId = owningSession(context);
+    requireValue(['find','resume','pause','redo'].includes(action) &&
+      (workflowId === undefined) !== (mediaPath === undefined), 'Use one workflowId or original mediaPath');
+    if (mediaPath !== undefined) workflowId = await locate(mediaPath);
+    requireValue(typeof workflowId === 'string' && idPattern.test(workflowId), 'No matching workflow');
+    const pointer = await store.read(workflowId);
+    requireValue(pointer?.workflowId === workflowId, 'Unknown bridge workflow');
+    if (needsMediaRecovery(pointer)) {
+      const ids = new Set();
+      for (const file of pointer.files) {
+        if (!sourceHash.test(file.sourceRevision)) continue;
+        const id = await locate(file.mediaPath, file.sourceRevision);
+        if (id) ids.add(id);
+      }
+      requireValue(ids.size === 1, 'No unique holder; find by individual original path');
+      [workflowId] = ids;
+    }
+    async function apply({read, write}) {
+      const workflow = await read();
+      requireValue(workflow?.workflowId === workflowId && workflow.targetLanguage === 'ru' &&
+        ['cpu','gpu'].includes(workflow.compute) && [undefined,'test','final'].includes(workflow.purpose) &&
+        !needsMediaRecovery(workflow), 'Unavailable bridge workflow');
+      const view = async () => {
+        const result = await verifiedStatus(workflow, true);
+        for (const [index, file] of workflow.files.entries()) {
+          if (file.draft) Object.assign(result.files[index], { draftRevision: file.draft.revision,
+            acceptedPages: file.accepted?.length, lastAcceptedOffset: file.accepted?.at(-1)?.offset });
+          if (file.publication?.exportStarted) result.files[index].exportStarted = true;
+        }
+        return { ...result, holder: workflow.sessionId, paused: Boolean(workflow.paused), version: version(workflow) };
+      };
+      if (action !== 'find') requireValue(expectedVersion === version(workflow), 'Workflow version changed; find again');
+      const files = workflow.files.filter(file => sourceHash.test(file.sourceRevision));
+      requireValue(files.length && workflow.files.every(file => files.includes(file) ||
+        (file.status === 'needsReview' && !file.draft && !file.output)), 'Missing source fingerprint');
+      for (const file of files) {
+        requireValue(localAbsolutePath(file.mediaPath) && (!file.draft || (draftBearing(file) &&
+          file.draft.mediaPath === file.mediaPath && sourceHash.test(file.draft.revision))), 'Invalid saved draft binding');
+        await verifySource(file, workflow.purpose);
+      }
+      if (action === 'find') return view();
+      if (workflow.compute === 'gpu' && workflow.routeState?.sessionId) {
+        requireValue(workflow.routeState.sessionId === (workflow.adoptedFromSessionId ?? workflow.sessionId) &&
+          workflow.routeState.batchId === workflowId, 'The saved GPU admission has another owner or batch');
+      }
+      let sourceSrtRetry = null;
+      if (action === 'redo') {
+        const file = findDraft(workflow, draftId);
+        requireValue(workflow.recognized && draftBearing(file) &&
+          ['awaitingTranslation','awaitingReview','needsReview','completed','noSpeech'].includes(file.status) &&
+          (['completed','noSpeech'].includes(file.status) || !(file.publication?.exportStarted || file.review?.approvedRevision)),
+        'Cannot redo an unresolved publication or recognition');
+        if (file.status === 'completed' || file.output) {
+          requireValue(sourceHash.test(file.output?.sha256), 'Missing published SRT receipt');
+          await verifyPublished(file.mediaPath, file.output);
+        }
+        const {history = [], ...previous} = file;
+        file.history = [...history, previous];
+        Object.assign(file, {draftId: randomUUID(), nextOffset: 0, accepted: [], status: 'awaitingTranslation',
+          review: undefined, publication: undefined, error: undefined});
+        prepareFirstPage(workflow, file);
+        if (['failed','exists'].includes(file.sourceSrt?.state)) sourceSrtRetry = file;
+      }
+      if (workflow.sessionId !== sessionId) {
+        workflow.adoptedFromSessionId ??= workflow.sessionId;
+        workflow.adoptedAt = new Date().toISOString();
+        workflow.sessionId = sessionId;
+      }
+      workflow.controlEpoch = randomUUID();
+      workflow.tokenKey = randomBytes(32).toString('hex');
+      workflow.paused = action === 'pause';
+      for (const file of files) {
+        const review = file.review;
+        // Fence stale edits and approvals (including A → B → A), not the in-flight publisher.
+        if (!review) continue;
+        const approved = review.approvedRevision === review.revision;
+        if (approved && ['publishing','blocked'].includes(file.status)) review.publicationRevision ??= review.revision;
+        review.revision = createHash('sha256').update(randomUUID()).digest('hex');
+        if (approved) review.approvedRevision = review.revision;
+      }
+      // Claims are an index. Only the locked workflow journal grants write access.
+      await claimMedia(workflow, files.filter(file => holdsMedia(workflow, file)), async () => {
+        // A refused claim leaves both the original SRT retry and the journal untouched.
+        if (sourceSrtRetry && saveSourceSrt) await saveSourceSrtFor(workflow, sourceSrtRetry);
+        await write(workflow);
+      }, context, { adopt: false, transfer: true });
+      if (action === 'resume' && !workflow.recognized) await beginOrRestore(workflow, read, write, context, true);
+      return view();
+    }
+    // A live start can hold the lock until the broker returns. Its atomic snapshot is still readable.
+    return action === 'find' ? apply({read: () => store.read(workflowId)}) : inWorkflow(workflowId, apply);
+  }
+
+  async function beginOrRestore(workflow, read, write, context, transferring = false) {
     const route = routes[workflow.compute];
     if (!route) {
       workflow.status = 'blocked';
@@ -397,6 +556,19 @@ export function createBridgeController({
         workflow.recognized = true;
       } else {
         let routeContext = context;
+        let mayPublish = Boolean(saveSourceSrt);
+        if (workflow.controlEpoch) {
+          // Both adapters persist before dispatch. A legacy missing field is not proof of non-dispatch.
+          const first = transferring && workflow.routeState === null && workflow.mediaClaimVersion === 1 &&
+            candidates.every(file => !file.draftId && !file.draft && !file.publication);
+          const failure = workflow.routeState?.startFailure;
+          const retryAcquire = transferring && workflow.compute === 'gpu' &&
+            workflow.routeState?.phase === 'admission_pending' && failure?.code === 'gpu_acquire_refused' &&
+            failure.leaseCreated === false && failure.jobId === workflow.workflowId;
+          requireValue(first || workflow.routeState, 'No saved recognition admission; use explicit resume for an unsent request');
+          routeContext = { ...context, retryAcquire, reconcileOnly: !first && !retryAcquire,
+            allowUntouched: !transferring && workflow.compute === 'cpu' };
+        }
         try {
           const adopted = await claimMedia(workflow, candidates, async () => {
             workflow.status = 'recognizing';
@@ -406,9 +578,10 @@ export function createBridgeController({
         } catch (error) {
           if (error.code !== 'media_workflow_active' || !canReadLegacyRecognition(workflow)) throw error;
           // Both pre-upgrade owners may already have work. Read their saved bindings but forbid any fresh admission.
-          routeContext = { ...context, async verifyRequestedModel() { throw mediaConflict(); } };
+          mayPublish = false;
+          routeContext = { ...routeContext, async verifyRequestedModel() { throw mediaConflict(); } };
         }
-        const result = await route.recognize({ ...workflow, files: candidates }, async state => {
+        const result = await route.recognize({ ...workflow, files: candidates }, async (state, completed) => {
           if (state?.startFailure) {
             // A detached start failure never rewrites a newer or settled admission.
             const current = await read();
@@ -420,7 +593,19 @@ export function createBridgeController({
             }
             return;
           }
+          if (workflow.controlEpoch && workflow.compute === 'gpu' && !routeContext.reconcileOnly &&
+            state?.sessionId === workflow.sessionId) {
+            // A first admission or a proved-empty retry belongs to the actual initiating chat.
+            delete workflow.adoptedFromSessionId;
+            delete workflow.adoptedAt;
+          }
           workflow.routeState = state;
+          // Keep the CPU admission intact while later files are pending.
+          if (mayPublish && workflow.compute === 'cpu' && completed?.draft) {
+            const file = candidates.find(item => item.mediaPath === completed.mediaPath);
+            verifyDraft(workflow, file, completed.draft);
+            if (!file.sourceSrt) await saveSourceSrtFor(workflow, file, completed);
+          }
           await write(workflow);
         }, routeContext);
         if (result.pending || result.blocked) {
@@ -429,36 +614,7 @@ export function createBridgeController({
           await write(workflow);
           return;
         }
-        requireValue(Array.isArray(result.files) && result.files.length === candidates.length &&
-          result.files.every((item, index) => item.mediaPath === candidates[index].mediaPath),
-        'The selected compute route returned different media');
-        const updates = result.files.map((resultFile, index) => {
-          const file = { ...candidates[index] };
-          if (resultFile.omissionDetection) file.omissionDetection = resultFile.omissionDetection;
-          const draft = resultFile.draft;
-          if (resultFile.error) {
-            Object.assign(file, { status: 'needsReview', error: reason(resultFile.error, 'recognition_failed') });
-          } else {
-            requireValue(draft?.mediaPath === file.mediaPath && draft.targetLanguage === workflow.targetLanguage &&
-              draft.totalCount === draft.sourceCues?.length && draft.totalCount > 0,
-            'The selected compute route returned an unverified subtitle draft');
-            Object.assign(file, { status: 'awaitingTranslation', draft, draftId: randomUUID(),
-              ...(resultFile.routeBinding ? { routeBinding: resultFile.routeBinding } : {}),
-              nextOffset: 0, accepted: [] });
-            const largestCue = draft.sourceCues.reduce((largest, cue) =>
-              Math.max(largest, Buffer.byteLength(JSON.stringify(cue.text)) + 224), 0);
-            file.pageSize = Math.max(1, Math.min(normalPageSize, Math.floor((maxPageBytes - 512) / largestCue) - 2));
-            if (largestCue + 512 > maxPageBytes) {
-              Object.assign(file, { status: 'needsReview', error: { code: 'source_page_too_large',
-                message: 'One source cue exceeds the model-facing page limit' } });
-            } else page(workflow, file, 0);
-          }
-          return file;
-        });
-        for (const [index, file] of updates.entries()) Object.assign(candidates[index], file);
-        if (result.cleanup) workflow.cleanup = result.cleanup;
-        if (result.restore) workflow.restore = result.restore;
-        workflow.recognized = true;
+        await acceptRecognition(workflow, candidates, result, mayPublish);
       }
       workflow.error = undefined;
       workflow.status = summary(workflow).status;
@@ -467,6 +623,64 @@ export function createBridgeController({
       workflow.error = reason(error, 'route_blocked');
     }
     await write(workflow);
+  }
+
+  // The original speech SRT is saved before any translation page is read; its failure never blocks the draft.
+  async function saveSourceSrtFor(workflow, file, { draft, detectedSourceLanguage } = file) {
+    // A language Whisper detected from speech names the file; otherwise the track tag or profile language does.
+    const languageDetected = /^[a-z]{2}$/.test(detectedSourceLanguage ?? '');
+    const language = languageDetected ? detectedSourceLanguage : file.sourceLanguage;
+    if (!/^[a-z]{2}$/.test(language ?? '')) {
+      file.sourceSrt = { state: 'skipped', reason: 'source_language_unknown', languageDetected };
+    } else if (language === workflow.targetLanguage) {
+      file.sourceSrt = { state: 'skipped', reason: 'same_as_target', language, languageDetected };
+    } else {
+      let fallback = 'source_changed';
+      try {
+        await verifySource(file, workflow.purpose);
+        fallback = 'source_srt_failed';
+        file.sourceSrt = { ...await saveSourceSrt({ mediaPath: file.mediaPath, language,
+          sourceCues: draft.sourceCues }), language, languageDetected };
+      } catch (error) {
+        file.sourceSrt = { state: 'failed', error: String(error?.code ?? fallback).toLowerCase(),
+          language, languageDetected };
+      }
+    }
+  }
+
+  function verifyDraft(workflow, file, draft) {
+    requireValue(file && draft?.mediaPath === file.mediaPath && draft.targetLanguage === workflow.targetLanguage &&
+      Array.isArray(draft.sourceCues) && draft.totalCount === draft.sourceCues.length && draft.totalCount > 0,
+    'The selected compute route returned an unverified subtitle draft');
+  }
+
+  async function acceptRecognition(workflow, candidates, result, mayPublish = Boolean(saveSourceSrt)) {
+    requireValue(Array.isArray(result.files) && result.files.length === candidates.length &&
+      result.files.every((item, index) => item.mediaPath === candidates[index].mediaPath),
+    'The selected compute route returned different media');
+    const updates = result.files.map((resultFile, index) => {
+      const file = { ...candidates[index] };
+      if (resultFile.omissionDetection) file.omissionDetection = resultFile.omissionDetection;
+      if (resultFile.detectedSourceLanguage) file.detectedSourceLanguage = resultFile.detectedSourceLanguage;
+      if (resultFile.error) {
+        return { ...file, status: 'needsReview', error: reason(resultFile.error, 'recognition_failed') };
+      }
+      const { draft } = resultFile;
+      verifyDraft(workflow, file, draft);
+      Object.assign(file, { status: 'awaitingTranslation', draft, draftId: randomUUID(),
+        ...(resultFile.routeBinding ? { routeBinding: resultFile.routeBinding } : {}),
+        nextOffset: 0, accepted: [] });
+      prepareFirstPage(workflow, file);
+      return file;
+    });
+    for (const [index, file] of updates.entries()) Object.assign(candidates[index], file);
+    if (result.cleanup) workflow.cleanup = result.cleanup;
+    if (result.restore) workflow.restore = result.restore;
+    workflow.recognized = true;
+    if (!mayPublish) return;
+    for (const [index, file] of candidates.entries()) {
+      if (!result.files[index].error && !file.sourceSrt) await saveSourceSrtFor(workflow, file);
+    }
   }
 
   async function publishFile(workflow, file, write, context) {
@@ -481,9 +695,11 @@ export function createBridgeController({
       if (!knownExport) {
         const checkedReview = review ?? prepareReview(file.draft, file.accepted);
         try {
-          requireLanguageReview(checkedReview, file.draft.sourceCues);
+          const source = sourceFor(file.draft, file.glossary);
+          requireLanguageReview(checkedReview, source);
+          requireReleaseLimits(checkedReview, source);
         } catch (error) {
-          if (error?.code !== 'subtitle_language_review_required') throw error;
+          if (!['subtitle_language_review_required','subtitle_quality_review_required'].includes(error?.code)) throw error;
           // A legacy export with no reply may already be writing. Preserve that checkpoint
           // and leave it blocked, instead of retrying it or starting a competing publisher.
           if (file.publication?.exportStarted) throw error;
@@ -492,14 +708,16 @@ export function createBridgeController({
           return;
         }
       }
-      let verified;
+      let verified, exported = review?.cues;
       // A saved review has the complete SRT. Only a native export already in progress needs its original route.
       if (review && (previousSha256 || !file.publication?.exportStarted)) {
         requireValue(idPattern.test(review.requestId ?? '') && review.approvedRevision === review.revision &&
           typeof verifySource === 'function', 'A verified media source and explicit review approval are required');
         await verifySource(file, workflow.purpose);
+        // Micro cues join a contiguous neighbour in the file; the review keeps its own cue IDs.
+        exported = mergeMicroCues(review.cues, file.glossary?.microCues);
         const input = { mediaPath: file.mediaPath, expectedPath, requestId: review.requestId,
-          cues: review.cues, previousSha256, previousCueCount: file.output?.cueCount };
+          cues: exported, previousSha256, previousCueCount: file.output?.cueCount };
         verified = await publishReviewed(input);
         stagedOutput = { ...input, receipt: verified };
       } else {
@@ -519,11 +737,12 @@ export function createBridgeController({
         verified = result.verified;
       }
       requireValue(typeof verified?.path === 'string' && keyPath(verified.path) === keyPath(expectedPath) &&
-        sourceHash.test(verified.sha256) && verified.cueCount === (review?.cues.length ?? file.draft.totalCount) &&
+        sourceHash.test(verified.sha256) && verified.cueCount === (exported?.length ?? file.draft.totalCount) &&
         verified.previousSha256 === previousSha256, 'The publisher did not verify the subtitle output');
       if (previousSha256) {
         file.corrections = [...(file.corrections ?? []), {
-          path: verified.path, previousSha256, sha256: verified.sha256, reviewRevision: review.revision,
+          path: verified.path, previousSha256, sha256: verified.sha256,
+          reviewRevision: review.publicationRevision ?? review.revision,
         }];
       }
       Object.assign(file, { status: 'completed', output: verified, error: undefined });
@@ -555,8 +774,9 @@ export function createBridgeController({
         (['publishing', 'blocked'].includes(file.status) && review.approvedRevision === expectedRevision),
       'The subtitle revision is unavailable for approval');
       validateApprovedReview(review.cues);
-      requireLanguageReview(review, file.draft.sourceCues);
-      if (!review.approvedRevision) {
+      requireLanguageReview(review, sourceFor(file.draft, file.glossary));
+      if (['awaitingReview', 'needsReview'].includes(file.status)) {
+        review.quality = requireQuality(file, workflow.detectAsrOmissions);
         review.approvedRevision = expectedRevision;
         review.requestId = randomUUID();
       }
@@ -584,9 +804,11 @@ export function createBridgeController({
         const saved = await read();
         if (saved) {
           const existing = owned(saved, workflowId, context);
-          // A previous attempt may have been blocked only by a claim from a dead session.
-          if (!needsMediaRecovery(existing)) return verifiedStatus(existing);
-          const adopted = await beginOrRestore(existing, read, write, context);
+          // A blocked competitor is a lookup pointer, never an admission waiting for a vacant claim.
+          const retry = !existing.controlEpoch && existing.compute === 'gpu' && !existing.recognized &&
+            existing.routeState?.phase === 'admission_pending' && existing.routeState.startFailure?.leaseCreated === false;
+          if (!retry) return verifiedStatus(existing);
+          const adopted = await beginOrRestore(existing, read, write, { ...context, retryAcquire: true });
           return verifiedStatus(adopted ?? existing);
         }
         const files = [];
@@ -596,18 +818,19 @@ export function createBridgeController({
             requireValue(localAbsolutePath(source?.mediaPath) && sourceHash.test(source.sourceRevision) &&
               !files.some(file => keyPath(file.mediaPath) === keyPath(source.mediaPath)),
             'The physical media path or source fingerprint is invalid or duplicated');
-            files.push({ ...source, status: 'recognizing' });
+            const glossary = await loadGlossary(mediaPath);
+            files.push({ ...source, status: 'recognizing', ...(glossary && { glossary }) });
           } catch (error) {
             files.push({ mediaPath, status: 'needsReview', error: reason(error, 'source_unavailable') });
           }
         }
         const workflow = { workflowId, sessionId, compute, targetLanguage, purpose, detectAsrOmissions, files,
           status: 'recognizing', recognized: false, routeState: null, mediaClaimVersion: 1, tokenKey: randomBytes(32).toString('hex') };
-        // Resolve every claim before persisting a new workflow. An adoptable stale claim
-        // returns the existing workflow instead of a competing one.
+        // Resolve every claim before persisting a new workflow. Start never changes the holder.
         try {
           const adopted = await claimMedia(workflow, files.filter(file => file.status === 'recognizing'), null, context);
           if (adopted) return verifiedStatus(adopted);
+          workflow.mediaClaimed = true;
         } catch (error) {
           if (error.code !== 'media_workflow_active') throw error;
           workflow.status = 'blocked';
@@ -621,14 +844,18 @@ export function createBridgeController({
       });
     },
 
-    async status({ workflowId }, context) {
+    async status(input, context) {
+      if (input.action !== undefined) return control(input, context);
+      requireValue(input.mediaPath === undefined && input.expectedVersion === undefined && input.draftId === undefined,
+        'Use an explicit status action for workflow control');
+      const { workflowId } = input;
       return inWorkflow(workflowId, async ({ read, write }) => {
         const workflow = owned(await read(), workflowId, context);
-        if (!workflow.recognized) await beginOrRestore(workflow, read, write, context);
+        if (!workflow.recognized && !needsMediaRecovery(workflow)) await beginOrRestore(workflow, read, write, context);
         for (const file of workflow.files) {
           if (file.status === 'publishing') await publishFile(workflow, file, write, context);
         }
-        return verifiedStatus(workflow);
+        return verifiedStatus(workflow, true);
       }, context);
     },
 
@@ -650,7 +877,20 @@ export function createBridgeController({
       const route = routes[workflow.compute];
       requireValue(typeof workflow.detectAsrOmissions === 'boolean' && typeof route?.readOmissions === 'function',
         'This subtitle draft has no available omission check');
-      return route.readOmissions(file, workflow, context, { offset, limit });
+      const page = await route.readOmissions(file, { ...workflow,
+        files: workflow.files.filter(item => sourceHash.test(item.sourceRevision ?? '')) }, context, { offset, limit });
+      if (!file.omissionDetection?.enabled || !['awaitingTranslation','awaitingReview','needsReview'].includes(file.status)) return page;
+      return inWorkflow(workflowId, async ({read,write}) => {
+        const current = owned(await read(), workflowId, context);
+        const target = findDraft(current, draftId);
+        requireValue(current.controlEpoch === workflow.controlEpoch &&
+          target.draft.jobId === file.draft.jobId && target.draft.revision === file.draft.revision &&
+          ['awaitingTranslation','awaitingReview','needsReview'].includes(target.status), 'Draft changed during omission read');
+        const before = target.speech?.length ?? 0;
+        recordOmissions(target, page, offset, limit);
+        if ((target.speech?.length ?? 0) !== before) await write(current);
+        return page;
+      }, context);
     },
 
     async submit({ workflowId, draftId, offset, pageToken, translations }, context) {
@@ -672,6 +912,7 @@ export function createBridgeController({
         file.nextOffset = current.nextOffset;
         if (file.nextOffset === null) {
           file.review = prepareReview(file.draft, file.accepted);
+          if (file.output) file.review.previousOutputSha256 = file.output.sha256;
           file.status = 'awaitingReview';
         }
         await write(workflow);
@@ -679,29 +920,72 @@ export function createBridgeController({
       }, context);
     },
 
-    async review({ workflowId, draftId, offset, textOffset }, context) {
+    async review({ workflowId, draftId, offset, through, textOffset, frameCueId, expectedRevision, frameCrop, preflight: check, decisions, probe }, context) {
       requireValue(idPattern.test(workflowId), 'A valid bridge workflow ID is required');
+      requireValue(frameCrop === undefined || frameCueId !== undefined, 'A crop requires frameCueId');
+      requireValue(decisions === undefined || check === true, 'Decisions require preflight:true');
+      requireValue(probe === undefined || (check === true && offset === 0 && decisions === undefined),
+        'Use probe with preflight:true, offset:0 and no decisions.');
+      requireValue(through === undefined || (!check && frameCueId === undefined && expectedRevision !== undefined),
+        'Use through only with a text review and the current revision.');
+      if (check === true) {
+        requireValue((decisions === undefined || offset === 0) && textOffset === undefined && frameCueId === undefined,
+          'Preflight takes no frame or textOffset. Submit decisions at offset 0.');
+        return inWorkflow(workflowId, async ({read,write}) => {
+          const workflow = owned(await read(), workflowId, context);
+          const file = findDraft(workflow, draftId);
+          requireValue(file.review && expectedRevision === file.review.revision, 'The review revision changed');
+          if (probe !== undefined) return probeSpeech(file, workflow.detectAsrOmissions, probe, readProbe, workflow.purpose);
+          if (decisions !== undefined) {
+            requireValue(['awaitingReview','needsReview'].includes(file.status), 'Draft is not open for review');
+            await resolveItems(file, workflow.detectAsrOmissions, decisions, readProbe, workflow.purpose);
+            await write(workflow);
+          }
+          return preflight(file, workflow.detectAsrOmissions, offset);
+        }, context);
+      }
       function view(workflow) {
         const file = findDraft(workflow, draftId);
-        const review = reviewFor(file);
+        const review = reviewFor(file, workflow);
         requireValue(review, 'The full translation draft is not ready for review');
-        const page = reviewPage(review, file.draft.sourceCues, offset, textOffset);
+        requireValue(expectedRevision === undefined || expectedRevision === review.revision, 'The review revision changed');
+        const page = reviewPage(review, sourceFor(file.draft, file.glossary), offset, textOffset, file.accepted, through, file.glossary);
         const output = { workflowId, draftId, ...page,
           ...(file.output ? { displayedOutputSha256: file.output.sha256 } : {}),
           ...(review.previousOutputSha256 ? { previousOutputSha256: review.previousOutputSha256 } : {}) };
-        const readCueIds = new Set(review.languageReview?.readCueIds);
-        const unread = ['awaitingReview', 'needsReview'].includes(file.status)
-          ? (page.recheckedCueIds ?? []).filter(cueId => !readCueIds.has(cueId)) : [];
-        return { review, output, readCueIds, unread };
+        return { review, output, file };
       }
-      const first = view(owned(await store.read(workflowId), workflowId, context));
-      if (!first.unread.length) return first.output;
+      const original = owned(await store.read(workflowId), workflowId, context);
+      const first = view(original);
+      if (frameCueId !== undefined) {
+        requireValue(expectedRevision === first.review.revision, 'The review revision changed');
+        const cue = first.output.cues.find(row => row.cueId === frameCueId);
+        requireValue(cue && typeof readFrame === 'function', 'Frame requires a cue on this review page');
+        const file = findDraft(original, draftId);
+        await verifySource(file, original.purpose);
+        const atMs = Math.floor((cue.start + cue.end) / 2);
+        const png = await readFrame(file.mediaPath, atMs, context.signal, frameCrop);
+        return inWorkflow(workflowId, async ({read,write}) => {
+          const current = owned(await read(), workflowId, context);
+          const target = findDraft(current, draftId);
+          const review = reviewFor(target, current);
+          requireValue(current.controlEpoch === original.controlEpoch && review?.revision === expectedRevision, 'The review revision changed');
+          if (['awaitingReview','needsReview'].includes(target.status) && !review.frameCueIds?.includes(frameCueId)) {
+            (review.frameCueIds ??= []).push(frameCueId);
+            await write(current);
+          }
+          return { workflowId, draftId, revision: expectedRevision, cue, frame: { atMs, png, ...(frameCrop && { frameCrop }) } };
+        }, context);
+      }
+      if (!['awaitingReview', 'needsReview'].includes(first.file.status)) return first.output;
       return inWorkflow(workflowId, async ({ read, write }) => {
         const workflow = owned(await read(), workflowId, context);
-        const { review, output, readCueIds, unread } = view(workflow);
-        if (unread.length) {
-          review.languageReview.readCueIds = [...readCueIds, ...unread];
-          await write(workflow);
+        requireValue(workflow.controlEpoch === original.controlEpoch, 'The workflow owner changed during review');
+        const { review, output, file } = view(workflow);
+        if (['awaitingReview', 'needsReview'].includes(file.status)) {
+          const changed = recordTextPage(review, output);
+          output.reviewCursor = reviewCursor(review);
+          if (changed) await write(workflow);
         }
         return output;
       }, context);
@@ -711,7 +995,7 @@ export function createBridgeController({
       return inWorkflow(workflowId, async ({ read, write }) => {
         const workflow = owned(await read(), workflowId, context);
         const file = findDraft(workflow, draftId);
-        const review = reviewFor(file);
+        const review = reviewFor(file, workflow);
         requireValue(['awaitingReview', 'needsReview', 'completed'].includes(file.status) && review,
           'This draft has no editable reviewed translation');
         requireValue(expectedRevision === review.revision, 'The review revision changed');
@@ -721,7 +1005,7 @@ export function createBridgeController({
         // A new correction of a completed SRT starts fresh. editReview still checks the current cue text.
         const editableReview = file.status === 'completed' && previousOutputSha256 !== undefined
           ? { ...review, languageReview: undefined } : review;
-        const next = editReview(editableReview, changes, file.durationMs, file.draft.sourceCues);
+        const {readback, ...next} = editReview(editableReview, changes, file.durationMs, sourceFor(file.draft, file.glossary));
         if (previousOutputSha256) {
           requireValue(next.cues.length > 0, 'A published SRT cannot be replaced by an empty file');
           next.previousOutputSha256 = previousOutputSha256;
@@ -732,7 +1016,9 @@ export function createBridgeController({
         }
         if (file.status === 'completed') await claimMedia(workflow, [file], saveReview, context, { adopt: false });
         else await saveReview();
-        return verifiedStatus(workflow);
+        const result = await verifiedStatus(workflow);
+        Object.assign(result.files.find(item=>item.draftId===draftId), {readback,reviewCursor:reviewCursor(next)});
+        return result;
       }, context);
     },
 
@@ -741,14 +1027,20 @@ export function createBridgeController({
 
     // Startup cleanup: release claims left by another boot or a dead process.
     // Draft-bearing awaitingTranslation/awaitingReview workflows are never deleted;
-    // they stay claimed until a new session adopts them through the start path.
-    async recoverClaims() {
+    // they stay claimed until an explicit transfer.
+    async recoverClaims(onlyWorkflow) {
       if (typeof store.claimKeys !== 'function') return;
       for (const key of await store.claimKeys()) {
+        if (onlyWorkflow && (await store.read(key))?.workflowId !== onlyWorkflow) continue;
         await store.withLock(key, async ({ read }) => {
           const record = await read();
-          if (!record || !idPattern.test(record.workflowId ?? '')) return;
-          if (ownerLiveness(record) === 'alive') return;
+          if (!record || !idPattern.test(record.workflowId ?? '') || (onlyWorkflow && record.workflowId !== onlyWorkflow)) return;
+          if (onlyWorkflow || ownerLiveness(record) === 'alive') {
+            const saved = await store.read(record.workflowId);
+            if (saved?.status === 'blocked' && saved.routeState?.phase === 'admission_pending')
+              await reconcileHolder(record.workflowId, item => mediaClaimKey(item.mediaPath) === key, record, true);
+            return;
+          }
           const holder = await reconcileHolder(record.workflowId,
             item => mediaClaimKey(item.mediaPath) === key, record) ?? await store.read(record.workflowId);
           const file = holder?.files?.find(item =>
@@ -768,6 +1060,10 @@ export function createBridgeController({
           'Only an unpublished bridge draft may be held');
         if (file.review) {
           file.review.revision = createHash('sha256').update(randomUUID()).digest('hex');
+          delete file.review.seenCueIds;
+          delete file.review.textOffsets;
+          delete file.review.decisions;
+          delete file.review.frameCueIds;
           if (file.review.languageReview) file.review.languageReview.readCueIds = [];
         }
         Object.assign(file, { status: 'needsReview', error: { code: 'source_review', message: description.trim() } });

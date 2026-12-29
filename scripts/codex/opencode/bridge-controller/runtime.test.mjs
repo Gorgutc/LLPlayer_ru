@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { publishSourceSrt } from './review-publication.mjs';
 import { createBrokerStatus, createMediaAccess } from './runtime.mjs';
+
+test('frame crops reject non-numbers, extra keys and out-of-bounds regions before opening the file',async()=>{
+  const media=createMediaAccess({roots:[],ffprobe:join(tmpdir(),'ffprobe.exe')});
+  const box={x:0,y:0,width:20,height:10};
+  for (const crop of [null,{...box,x:-1},{...box,height:0},{...box,y:91},{...box,x:90},{...box,width:'10,scale=50'},
+    {...box,x:1.2},{...box,filter:'null'}]) {
+    await assert.rejects(media.readFrame('missing.mp4',2000,undefined,crop),/Invalid frame crop/);
+  }
+});
 
 test('status reports only a matching in-progress GPU lease as pending and surfaces a broker 404', async t => {
   const root = await mkdtemp(join(tmpdir(), 'llplayer-broker-status-'));
@@ -59,5 +69,33 @@ test('probes source duration for review edits while retaining streams without du
   assert.equal(known.streamIndex, 1);
   duration = 'N/A';
   assert.deepEqual(await media.inspectMedia(file, {}, 'final'),
-    {mediaPath: known.mediaPath, sourceRevision: known.sourceRevision, streamIndex: 1, sourceLanguage: 'en'});
+    {mediaPath: known.mediaPath, sourceRevision: known.sourceRevision, streamIndex: 1, sourceLanguage: 'en',
+      sourceLanguageTagged: false});
+});
+
+test('source srt: inspectMedia marks a tagged source language and falls back to the profile without a tag', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'llplayer-bridge-language-')));
+  const file = join(root, 'input.mp4');
+  await writeFile(file, 'test media bytes');
+  t.after(async () => { await unlink(file); await rmdir(root); });
+  let streams = [{ index: 1 }];
+  const media = createMediaAccess({ roots: [root], ffprobe: 'ffprobe', defaultSourceLanguage: 'en',
+    async runProbe() { return { stdout: JSON.stringify({ streams, format: { duration: '1' } }) }; },
+  });
+  const language = async () => {
+    const { mediaPath, sourceRevision, ...rest } = await media.inspectMedia(file, {}, 'final');
+    return rest;
+  };
+  assert.deepEqual(await language(), { streamIndex: 1, sourceLanguage: 'en', sourceLanguageTagged: false, durationMs: 1000 });
+  for (const [tag, sourceLanguage] of [['DEU', 'de'], ['fr', 'fr']]) {
+    streams = [{ index: 1, tags: { language: tag } }];
+    assert.deepEqual(await language(), { streamIndex: 1, sourceLanguage, sourceLanguageTagged: true, durationMs: 1000 });
+  }
+});
+
+test('source srt: the runtime wires the original SRT saver into the controller', async () => {
+  const source = await readFile(new URL('./runtime.mjs', import.meta.url), 'utf8');
+  assert.match(source, /import \{ publishSourceSrt \} from '\.\/review-publication\.mjs';/);
+  assert.match(source, /saveSourceSrt: publishSourceSrt/);
+  assert.equal(typeof publishSourceSrt, 'function');
 });

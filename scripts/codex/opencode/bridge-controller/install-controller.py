@@ -30,13 +30,28 @@ LEGACY = frozenset(RAW + MANAGED)
 RUNTIME = (
     "index.mjs", "runtime.mjs", "controller.mjs", "journal.mjs", "cpu-route.mjs",
     "gpu-route.mjs", "gpu-provision.mjs", "publish.mjs", "translation-pages.mjs",
-    "review.mjs", "review-publication.mjs", "asr-omissions.mjs", "package.json",
+    "review.mjs", "review-publication.mjs", "quality.mjs", "asr-omissions.mjs", "package.json",
 )
 DOCUMENTS = (Path("AGENTS.md"),) + tuple(
     Path(".opencode/skills") / name / "SKILL.md"
     for name in ("llplayer-subtitles", "llplayer-subtitle-review", "llplayer-batch-translation")
 )
-SKILL_SUPPORT = (Path(".opencode/skills/llplayer-subtitles/recheck-window.mjs"),)
+# References, assets and tools the skill texts link to. They arrive with their directories.
+SKILL_SUPPORT = (
+    Path(".opencode/skills/llplayer-subtitles/recheck-window.mjs"),
+    Path(".opencode/skills/llplayer-subtitle-review/references/preflight.md"),
+    Path(".opencode/skills/llplayer-subtitle-review/references/spoken-ru.md"),
+    Path(".opencode/skills/llplayer-batch-translation/assets/orchestrator-prompt.md"),
+    Path(".opencode/skills/llplayer-batch-translation/assets/receipt-template.md"),
+    Path(".opencode/skills/llplayer-batch-translation/references/asr-profile.md"),
+    Path(".opencode/skills/llplayer-batch-translation/references/course-glossary.md"),
+    Path(".opencode/skills/llplayer-batch-translation/references/course-runbook.md"),
+    Path(".opencode/skills/llplayer-batch-translation/references/glossary-blender.md"),
+    Path(".opencode/skills/llplayer-batch-translation/references/runtime-broker.md"),
+    Path(".opencode/skills/llplayer-batch-translation/tools/glossary-apply.mjs"),
+    Path(".opencode/skills/llplayer-batch-translation/tools/glossary-base.json"),
+    Path(".opencode/skills/llplayer-batch-translation/tools/glossary-report.mjs"),
+)
 SUBTITLE_ENTRYPOINTS = (
     Path(".opencode/skills/llplayer-translate-subtitles/SKILL.md"),
     Path(".opencode/commands/subtitles.md"),
@@ -198,6 +213,11 @@ def config_with_upgraded_controller(data):
     return json_bytes(config)
 
 
+def optional(project, path):
+    """The current bytes of a file whose directory may not exist yet."""
+    return None if checked_node(project / path.parent) is None else read_file(project / path, required=False)
+
+
 def snapshots(source, project, settings, expected_sha256):
     physical_directory(source)
     physical_directory(project)
@@ -217,7 +237,7 @@ def snapshots(source, project, settings, expected_sha256):
     changes.append(Change(MODULE / "runtime-settings.json", None, settings_data))
     changes.extend(Change(path, read_file(project / path), read_file(source / "project" / path))
                    for path in DOCUMENTS)
-    changes.extend(Change(path, read_file(project / path, required=False), read_file(source / "project" / path))
+    changes.extend(Change(path, optional(project, path), read_file(source / "project" / path))
                    for path in SKILL_SUPPORT)
     for path in SUBTITLE_ENTRYPOINTS:
         target = project / path
@@ -320,12 +340,13 @@ def install(source, project, settings, backup, expected_sha256):
         check_parents(project / MODULE)
         (project / MODULE).mkdir()
         created_directories.append(MODULE)
-        for path in SUBTITLE_ENTRYPOINTS:
-            directory = project / path.parent
-            check_parents(directory)
-            if checked_node(directory) is None:
-                directory.mkdir()
-                created_directories.append(path.parent)
+        # Shallowest first, so a new directory never waits for its own parent.
+        directories = {change.relative.parent for change in changes} - {Path(".")}
+        for directory in sorted(directories, key=lambda path: (len(path.parts), path.as_posix())):
+            check_parents(project / directory)
+            if checked_node(project / directory) is None:
+                (project / directory).mkdir()
+                created_directories.append(directory)
         for change in changes:
             if change.before != change.after:
                 atomic_change(project / change.relative, change.before, change.after)
