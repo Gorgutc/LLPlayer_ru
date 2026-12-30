@@ -369,6 +369,66 @@ test('ASR: speech in context alone does not contradict silence in the checked in
   assert.equal(closed.ready,true);
 });
 
+test('ASR: the whisper-cohere pair asks the profile presence engine; speech without word times goes straight to Cohere',async t=>{
+  const id='asr:0';
+  const quiet=await reviewedWindow(t,{quiet:true});
+  const repeat=await quiet.review({recheck:{id,reason:'speech'}});
+  assert.equal(repeat.engine,'whisper');
+  const presence=await quiet.review({recheck:{id,reason:'speech',after:repeat.receiptId}});
+  assert.equal(presence.engine,'tinyasr');
+  assert.equal(presence.status,'done');
+  const words=await quiet.review({recheck:{id,reason:'words',after:presence.receiptId}});
+  assert.equal(words.engine,'cohere-2');
+  assert.equal(words.status,'done');
+  assert.deepEqual(quiet.calls,['whisper','tinyasr','cohere-2']);
+  const f=await reviewedWindow(t,{quiet:[{start:0,end:4,text:'Hello world'}]});
+  const second=await f.review({recheck:{id,reason:'words'}});
+  const third=await f.review({recheck:{id,reason:'words',after:second.receiptId}});
+  assert.equal(third.engine,'cohere-2');
+  assert.equal(third.role,'short');
+  assert.equal(third.status,'done');
+  assert.deepEqual(f.calls,['whisper','cohere-2']);
+  const asked=await f.review({recheck:{id,reason:'speech',after:second.receiptId}});
+  assert.equal(asked.engine,'tinyasr');
+  assert.deepEqual(f.calls,['whisper','cohere-2','tinyasr']);
+  // A failed profile fallback is a skipped optional check, not a failed explicit request.
+  await writeFile(quiet.settings.witnessBindings,'{}');
+  const cueRepeat=await quiet.review({recheck:{cueId,reason:'speech'}});
+  const fallen=await quiet.review({recheck:{cueId,reason:'speech',after:cueRepeat.receiptId}});
+  assert.equal(fallen.engine,'tinyasr');
+  assert.equal(fallen.status,'skipped');
+  assert.equal(fallen.code,'witness_binding_changed');
+  assert.equal(fallen.retryable,true);
+});
+
+test('ASR: a zero-length word leaves the check without word times instead of voiding it, and the third pass still runs',async t=>{
+  const f=await reviewedWindow(t,{quiet:[{start:0,end:2,text:'Hello world',words:[
+    {start:.3,end:.8,word:'Hello'},{start:1,end:1,word:'world'}]}]});
+  const id='asr:0';
+  const second=await f.review({recheck:{id,reason:'words'}});
+  assert.equal(second.status,'done');
+  const proof=await f.review({probe:{id,receiptId:second.receiptId}});
+  assert.equal(proof.speech,true);
+  assert.equal(proof.wordTiming,'missing');
+  const third=await f.review({recheck:{id,reason:'words',after:second.receiptId}});
+  assert.equal(third.engine,'cohere-2');
+  assert.equal(third.status,'done');
+  const cue=await f.review({recheck:{cueId,reason:'term'}});
+  assert.equal(cue.status,'done');
+  const term=await f.review({recheck:{cueId,reason:'term',after:cue.receiptId}});
+  assert.equal(term.engine,'cohere-2');
+  assert.equal(term.role,'term');
+  assert.equal(term.status,'done');
+  assert.deepEqual(f.calls,['whisper','cohere-2','whisper','cohere-2']);
+  // The same defect outside the checked interval does not withhold silence from a pause.
+  const away=await reviewedWindow(t,{quiet:[{start:3,end:3.2,text:'x',words:[{start:3,end:3,word:'x'}]}]});
+  const repeat=await away.review({recheck:{id,reason:'speech'}});
+  const quiet=await away.review({probe:{id,receiptId:repeat.receiptId}});
+  assert.equal(quiet.speech,false);
+  assert.equal(quiet.wordTiming,'empty');
+  assert.equal((await away.review({decisions:[{id,receiptId:repeat.receiptId,noSpeech:true}]})).ready,true);
+});
+
 test('ASR: timeout stays unresolved; a repeated request cannot start another process',async t=>{
   const f=await reviewedWindow(t,{timeout:true});
   const result=await checked(f);
@@ -548,10 +608,69 @@ test('extracts only the words of a gap, clipping times and assigning a shared mi
   assert.deepEqual((await probe(7349,7990)).words.map(w=>w.text),['alright?']);
   assert.deepEqual((await probe(7990,8250)).words,[{startMs:7990,endMs:8170,text:'So,'}]);
   const edge=await probe(8129,8250);
-  assert.equal(edge.speech,true);
-  assert.equal(edge.wordTiming,'edge');
+  assert.equal(edge.speech,false);
+  assert.equal(edge.wordTiming,'empty');
   assert.deepEqual(edge.words,[]);
   assert.equal((await probe(7310,7470)).speech,false);
+});
+
+test('a word that only touches the interval edge is the neighbour cue onset drift, not speech inside a pause', async t=>{
+  // Lesson 17: the repeat put "Let's" 180 ms before the next cue; the 9.7 s pause itself holds no word.
+  const f=await fixture(t,[{start:4,end:4.95,text:"Let's rest.",words:[
+    {start:4,end:4.45,word:"Let's"},{start:4.7,end:4.95,word:'rest.'}]}]);
+  const r=await recheckWindow([f.input,'5.25','10.25','en','3'],f.options);
+  const read=runtime.createProbeReader(f.stateDirectory);
+  const probe=(a,b)=>read({mediaPath:f.input,streamIndex:3,sourceRevision:r.sourceSha256},r.receiptId,a,b);
+  for (const end of [9430,9450,9475]) {
+    const pause=await probe(8000,end);
+    assert.equal(pause.speech,false);
+    assert.equal(pause.wordTiming,'empty');
+  }
+  const onset=await probe(8000,9476);
+  assert.equal(onset.wordTiming,'words');
+  assert.deepEqual(onset.words.map(w=>w.text),["Let's"]);
+  // A long timed word follows the same rule: only its midpoint decides.
+  const g=await fixture(t,[{start:4.35,end:5.15,text:"Let's",words:[{start:4.35,end:5.15,word:"Let's"}]}]);
+  const s=await recheckWindow([g.input,'5.25','10.25','en','3'],g.options);
+  const readG=async(a,b)=>runtime.createProbeReader(g.stateDirectory)(
+    {mediaPath:g.input,streamIndex:3,sourceRevision:s.sourceSha256},s.receiptId,a,b);
+  assert.equal((await readG(8000,9930)).speech,false);
+  assert.equal((await readG(8000,10001)).wordTiming,'words');
+  // A word that covers the whole interval is speech inside it wherever its midpoint lies.
+  const covered=await readG(9600,9700);
+  assert.equal(covered.speech,true);
+  assert.deepEqual(covered.words,[{startMs:9600,endMs:9700,text:"Let's"}]);
+  // A segment without word times stays conservative: any overlap is speech that cannot be quoted.
+  const h=await fixture(t,[{start:4.25,end:5.2,text:'Okay, rest.'}]);
+  const u=await recheckWindow([h.input,'5.25','10.25','en','3'],h.options);
+  const untimed=await runtime.createProbeReader(h.stateDirectory)(
+    {mediaPath:h.input,streamIndex:3,sourceRevision:u.sourceSha256},u.receiptId,8000,9730);
+  assert.equal(untimed.speech,true);
+  assert.equal(untimed.wordTiming,'missing');
+  assert.deepEqual((await probe(9300,10250)).words.map(w=>w.text),["Let's",'rest.']);
+});
+
+test('only the neighbour cues boundary words inside a pause are not missed speech, whichever engine hears them there', async t=>{
+  // Lesson 17 again: TinyASR and Cohere both placed the previous cue's last word about 400 ms into the pause.
+  const run = async words => {
+    const f=await fixture(t,[{start:words[0].start,end:words.at(-1).end,text:words.map(w=>w.word).join(' '),words}]);
+    const r=await recheckWindow([f.input,'5.25','10.25','en','3'],f.options);
+    const file={mediaPath:f.input,streamIndex:3,sourceRevision:r.sourceSha256,draft:{sourceCues:[
+      {cueId:'a',start:'00:00:06.640',end:'00:00:08.000',text:'not make it smaller.'},
+      {cueId:'b',start:'00:00:09.730',end:'00:00:11.000',text:"Let's try to loft these."}]}};
+    return {r,file,read:runtime.createProbeReader(f.stateDirectory)};
+  };
+  const bleed=await run([{start:2.8,end:3.2,word:'smaller.'},{start:4,end:4.45,word:"Let's"}]);
+  const pause=await bleed.read(bleed.file,bleed.r.receiptId,8000,9730);
+  assert.equal(pause.speech,false);
+  assert.equal(pause.wordTiming,'empty');
+  // Without the source cues the same words stay speech: the attribution needs the neighbours.
+  assert.equal((await bleed.read({...bleed.file,draft:undefined},bleed.r.receiptId,8000,9730)).speech,true);
+  // A word of its own inside the interval keeps every word, boundary words included.
+  const own=await run([{start:2.8,end:3.2,word:'smaller.'},{start:3.3,end:3.6,word:'Hello'}]);
+  const mixed=await own.read(own.file,own.r.receiptId,8000,9730);
+  assert.equal(mixed.speech,true);
+  assert.deepEqual(mixed.words.map(w=>w.text),['smaller.','Hello']);
 });
 
 test('an untimed segment is neither scoped words nor silence; malformed word evidence is rejected', async t => {

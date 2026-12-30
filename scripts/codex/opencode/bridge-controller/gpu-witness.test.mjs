@@ -131,10 +131,12 @@ test('GPU witnesses: prepared speech prevents a silence decision and incomplete 
     review:{seenCueIds:[cueId],cues:[{cueId,start:0,end:1200,text:'Слово.'}],revision:sha('r')},
     accepted:[{offset:0,cues:[{cueId,text:'Слово.'}]}],speech:[{kind:'gap',startMs:0,endMs:1000}],
     omissionDetection:{enabled:true,applied:true,status:'analyzed',totalCount:1}};
-  const decide=evidence=>resolveItems(file,true,[{id:'asr:0',receiptId:randomUUID(),noSpeech:true}],
-    async()=>({speech:false,pass:2}),'test',async()=>evidence);
+  const decide=(evidence,probe=async()=>({speech:false,pass:2,wordTiming:'empty'}))=>
+    resolveItems(file,true,[{id:'asr:0',receiptId:randomUUID(),noSpeech:true}],probe,'test',async()=>evidence);
   await assert.rejects(decide({speech:true,alignment:'words'}),/prepared GPU/);
   await assert.rejects(decide({speech:false,alignment:'missing'}),/incomplete/);
+  // Silence needs a repeat that is empty, not one whose word times are unreliable.
+  await assert.rejects(decide({speech:false,alignment:'empty'},async()=>({speech:false,pass:2,wordTiming:'missing'})),/conflicts/);
   assert.equal(file.review.decisions,undefined);
   await decide({speech:false,alignment:'empty'});
   assert.equal(file.review.decisions[0].noSpeech,true);
@@ -175,6 +177,15 @@ test('GPU witnesses: read only settled, scoped evidence after the mandatory chec
     assert.equal((await proof()).text,expected);
   }
   asr.language='en';
+  // Only a 150 ms tail of "two." reaches the checked 800–1350 ms: the neighbour cue's onset, not speech inside.
+  await set({...payload,chunks:[{...chunk,words:[{text:'One',start:.1,end:.5},{text:'two.',start:1.2,end:1.6}]}]});
+  assert.equal((await proof()).speech,false);
+  // The next cue's own first word heard a little early is not speech inside the checked interval either.
+  await set(payload);
+  file.draft.sourceCues=[{cueId:randomUUID(),start:'00:00:01.350',end:'00:00:01.600',text:'two.'}];
+  assert.equal((await proof()).speech,false);
+  delete file.draft.sourceCues;
+  assert.equal((await proof()).speech,true);
   for(const changed of [{device:'cpu'},{remaining:1},{streamIndex:1},{jobId:randomUUID()},{purpose:'final'},
     {identity:{...identity,ownerSessionId:'ses_other'}},{selection:{...asr.gpu,engine:'other'}},{language:'ru'},
     {identity:{...identity,planDigest:sha('changed')}},{sourceRevision:sha('other')},{requestId:randomUUID()}]){
@@ -194,6 +205,10 @@ test('GPU witnesses: read only settled, scoped evidence after the mandatory chec
   assert.equal(asr.gpuUsed,1);
   assert.deepEqual(await ask(key),result);
   assert.equal(saves,1);
+  // Speech without word times still reaches the prepared words instead of a role refusal.
+  const partial=await reviewWindow({file,target,workflow:{witnessPlan,purpose:'test',compute:'gpu'},recheck:{reason:'term',prepared:true,after:key},
+    runRecheck:assert.fail,readProbe:async()=>({speech:true,wordTiming:'missing'}),readGpuWitness:reader,save:async()=>{saves++;}});
+  assert.equal(partial.status,'done');assert.equal(partial.pass,4);assert.equal(partial.text,'two.');
   delete file.gpuReceipt;delete asr.gpuReady;file.asrChecks=[prior];
   const missing=await ask(key);
   assert.equal(missing.code,'witness_not_prepared');

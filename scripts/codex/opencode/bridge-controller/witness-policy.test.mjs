@@ -47,7 +47,7 @@ test('an enabled external CPU adapter is pinned without exposing its paths; remo
   const route = fileRoute(plan,{detectedSourceLanguage:'fr'},true);
   const select = reason => chooseWindow(plan,route,{open:true,confirmed:true,reason,windowMs:7000});
   assert.equal(select('term').engine.id,'example');
-  assert.equal(select('words').skip,'witness_role_unsupported');
+  assert.equal(select('words').skip,'no_rule');
   assert.throws(() => fileRoute(plan,{sourceLanguage:'en',sourceLanguageTagged:true}),{code:'witness_language_unsupported'});
   delete f.available.example;
   await f.save();
@@ -95,6 +95,39 @@ test('a direct request wins over a preset for the specified pass only', async t 
   assert.deepEqual(await select({third:'cohere-nano'}),['sequential','whisper','whisper','cohere-nano']);
   assert.deepEqual(await select({mode:'auto'}),['auto','whisper','whisper','qwen3']);
   assert.throws(() => witnessRequest({mode:'single',third:'qwen3'}),/conflicts/);
+});
+
+test('an explicit third pass serves only the roles it supports; the profile keeps presence and the rest', async t => {
+  const f = await catalog(t);
+  const pick = async (third, {language='en', ms=6000}={}) => {
+    const plan = await f.plan(third ? {scenario:'whisper-cohere',third} : {mode:'auto'});
+    const route = fileRoute(plan,{detectedSourceLanguage:language},true);
+    const select = (reason, confirmed=true, length=ms) => {
+      const out = chooseWindow(plan,route,{open:true,reason,windowMs:length,confirmed});
+      return `${out.role}:${out.engine?.id ?? out.skip}`;
+    };
+    return {route, plan, select};
+  };
+  const pair = await pick('cohere-2');
+  assert.deepEqual(pair.route.allowed,['cohere-2','tinyasr']);
+  assert.equal(pair.select('term'),'term:cohere-2');
+  assert.equal(pair.select('words'),'short:cohere-2');
+  assert.equal(pair.select('words',true,12000),'words:cohere-2');
+  assert.equal(pair.select('words',false),'speech:tinyasr');
+  assert.equal(pair.select('speech'),'speech:tinyasr');
+  const auto = await pick(undefined);
+  assert.equal(auto.select('words',true,11000),'short:qwen3');
+  assert.equal(auto.select('words',true,11001),'words:cohere-2');
+  assert.equal(auto.select('words',false),'speech:tinyasr');
+  const single = await f.plan({scenario:'whisper-cohere',mode:'single'});
+  assert.deepEqual(single.engines,[]);
+  assert.equal(chooseWindow(single,fileRoute(single,{detectedSourceLanguage:'en'},true),
+    {open:true,reason:'speech',windowMs:6000,confirmed:false}).skip,'single');
+  // The explicit engine still has to match the track language; a missing profile rule stays visible.
+  assert.throws(() => fileRoute(pair.plan,{detectedSourceLanguage:'ru'}),{code:'witness_language_unsupported'});
+  f.profile.rules.en.speech = 'cohere-2';
+  await f.save();
+  assert.equal((await pick('cohere-2')).select('speech'),'speech:witness_role_unsupported');
 });
 
 test('check every pinned file, including code and the separate alignment bundle, before execution', async t => {

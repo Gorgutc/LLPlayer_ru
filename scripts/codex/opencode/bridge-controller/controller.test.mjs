@@ -867,7 +867,7 @@ test('foreign text blocks publication until the exact cue is fixed and its curre
 
 test('a later SHA-bound correction can remove a repaired cue from a completed revision', async t => {
   const f = await fixture(t, {
-    async readProbe() { return {speech:false,sha256:'d'.repeat(64)}; },
+    async readProbe() { return {speech:false,wordTiming:'empty',sha256:'d'.repeat(64)}; },
     async publishReviewed({ cues, expectedPath, previousSha256 }) {
       return { path: expectedPath, sha256: (previousSha256 ? 'c' : 'b').repeat(64), cueCount: cues.length,
         ...(previousSha256 ? { previousSha256 } : {}) };
@@ -1374,7 +1374,7 @@ test('review retimes and inserts cues, then an explicit correction links exact p
 });
 
 test('confirmed deletion of every suspect cue yields no SRT', async t => {
-  const f = await fixture(t,{async readProbe() { return {speech:false,sha256:'d'.repeat(64)}; }});
+  const f = await fixture(t,{async readProbe() { return {speech:false,wordTiming:'empty',sha256:'d'.repeat(64)}; }});
   const { workflowId, files: [{ draftId }] } = await f.create().start(request('cpu'), owner);
   const ref = { workflowId, draftId, offset: 0 };
   const { pageToken } = await f.create().read(ref, owner);

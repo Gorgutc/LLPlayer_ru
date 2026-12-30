@@ -275,8 +275,8 @@ export async function resolveItems(file, enabled, decisions, readProbe, purpose,
       need(typeof proof?.speech==='boolean', 'CPU receipt did not establish speech or silence.');
     }
     if (noSpeech === true) {
-      need(!cueId && !quote && sourceQuote === undefined && proof?.speech === false && proof.pass!==3,
-        'Window contains speech or conflicts with the noSpeech decision.');
+      need(!cueId && !quote && sourceQuote === undefined && proof?.speech === false && proof.pass !== 3 &&
+        proof.wordTiming === 'empty', 'Window contains speech or conflicts with the noSpeech decision.');
       if (file.gpuReceipt) {
         const other=await readGpuWitness(file,purpose,{startMs,endMs});
         need(other.speech===false && other.alignment!=='missing','Conflicting or incomplete prepared GPU evidence.');

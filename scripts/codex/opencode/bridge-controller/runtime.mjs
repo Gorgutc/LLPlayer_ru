@@ -12,6 +12,7 @@ import { createGpuProvision } from './gpu-provision.mjs';
 import { createWorkflowStore } from './journal.mjs';
 import { publishTranslation } from './publish.mjs';
 import { publishSourceSrt } from './review-publication.mjs';
+import { milliseconds } from './review.mjs';
 import { sha } from './witness-policy.mjs';
 import { alignWitness, windowPcm } from './witness-window.mjs';
 
@@ -22,6 +23,18 @@ const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const spoken = text => text.normalize('NFC').replace(/[^\p{L}\p{N}\p{M}]/gu,'');
 const languageAliases = { eng:'en', rus:'ru', zho:'zh', chi:'zh', jpn:'ja', kor:'ko',
   deu:'de', ger:'de', fra:'fr', fre:'fr', spa:'es', ita:'it', por:'pt', ukr:'uk', pol:'pl', hin:'hi' };
+
+// The previous cue's last word and the next cue's first word bleed across a pause edge by a few
+// hundred milliseconds. Whichever engine hears them inside the interval, no speech was missed there.
+const token = text => typeof text === 'string' && text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+function boundaryWords(file, startMs, endMs) {
+  const source = Array.isArray(file.draft?.sourceCues) ? file.draft.sourceCues : [];
+  const tokens = text => String(text ?? '').trim().split(/\s+/).map(token).filter(Boolean);
+  const nearest = (edge, from, sign) => source.filter(c => sign * (milliseconds(c[edge]) - from) >= 0)
+    .sort((a,b) => sign * (milliseconds(a[edge]) - milliseconds(b[edge])))[0];
+  return new Set([tokens(nearest('end',startMs,-1)?.text).at(-1), tokens(nearest('start',endMs,1)?.text)[0]]);
+}
+const onlyBoundary = (words, edge) => words.length > 0 && words.every(word => edge.has(token(word)));
 
 function requireValue(condition, message) {
   if (!condition) throw Error(message);
@@ -105,16 +118,18 @@ export function createProbeReader(stateDirectory) {
       requireValue(Number.isFinite(part?.start) && Number.isFinite(part.end) && part.start >= 0 &&
         part.end >= part.start && part.end <= to-from+0.25, 'Invalid CPU timestamps.');
       const start = Math.round((from+part.start)*1000), end = Math.round((from+part.end)*1000);
-      requireValue(end > start, 'Invalid CPU timestamp duration.');
-      const a = Math.max(startMs,start), b = Math.min(endMs,end);
-      if (b <= a) return;
-      // Even the tail of a word rules out silence. Only its original midpoint assigns the word.
+      const a = Math.max(startMs,start), b = Math.min(endMs,end), mid = (start + end) / 2;
+      // A word rounded to zero length carries no time; inside the interval it leaves the check without word times.
+      if (end <= start) { if (start >= startMs && start < endMs) missing = true; return; }
+      // A word belongs to the interval holding its midpoint, or the one it covers entirely: the neighbour
+      // cue's onset drift is not speech inside a pause. Untimed segments stay conservative: any overlap.
+      const within = mid >= startMs && mid < endMs || start <= startMs && end >= endMs;
+      if (b <= a || timed && !within) return;
+      const text = timed && typeof part.word === 'string' && part.word.trim();
+      requireValue(!timed || text && text.length <= 180 && !text.includes('\0'), 'Invalid CPU word.');
       intervals.push([a,b]);
       if (!timed) { missing = true; return; }
-      const text = typeof part.word === 'string' && part.word.trim();
-      requireValue(text && text.length <= 180 && !text.includes('\0'), 'Invalid CPU word.');
-      const mid = (start + end) / 2;
-      if (mid >= startMs && mid < endMs) words.push({startMs:a,endMs:b,text,...(v2 && part.join && {join:true})});
+      words.push({startMs:a,endMs:b,text,...(v2 && part.join && {join:true})});
     }
     for (const segment of segments) {
       requireValue(typeof segment?.text === 'string' && (segment.words == null || Array.isArray(segment.words)),
@@ -125,7 +140,10 @@ export function createProbeReader(stateDirectory) {
         for (const word of segment.words) record(word,true);
       } else if (segment.text.trim()) record(segment,false);
     }
-    const wordTiming = missing ? 'missing' : words.length ? 'words' : intervals.length ? 'edge' : 'empty';
+    // Only the neighbour cues' boundary words inside the interval: the engines merely disagree
+    // about where those words start or end, so the interval holds no speech of its own.
+    if (!missing && onlyBoundary(words.map(w => w.text), boundaryWords(file,startMs,endMs))) intervals.length = words.length = 0;
+    const wordTiming = missing ? 'missing' : words.length ? 'words' : 'empty';
     requireValue(!v2 || wordTiming==='words' || target?.checkOverlapOnly,
       'No complete witness words in this interval; the issue remains open.');
     return { speech:intervals.length>0, intervals, sha256, wordTiming, words:missing ? [] : words,
@@ -323,7 +341,8 @@ export function createGpuWitnessReader(settingsFile,previousSettingsFile) {
       JSON.stringify(r.selection)===JSON.stringify(asr.gpu) &&
       [r.weightsSha256,r.adapterSha256].every(x=>typeof x==='string' && /^[a-f0-9]{64}$/.test(x)) &&
       Array.isArray(r.chunks) && r.chunks.length>0 && r.chunks.length<=128,'GPU witness does not belong to this source');
-    let through=startMs,text='',speech=false,missing=false;
+    let through=startMs,text='',missing=false;
+    const inside=[];
     for(const chunk of r.chunks.toSorted((a,b)=>a.startMs-b.startMs)) {
       const {startMs:from,endMs:to,samples,pcmSha256}=chunk;
       requireValue(Number.isSafeInteger(from) && Number.isSafeInteger(to) && from>=0 && to>from &&
@@ -335,15 +354,16 @@ export function createGpuWitnessReader(settingsFile,previousSettingsFile) {
       if (alignment==='missing') missing=true;
       let first=true;
       for (const item of words) {
-        const a=from+Math.round(item.start*1000),b=from+Math.round(item.end*1000);
-        if(a<endMs && b>startMs)speech=true;
-        if(from<=through && (a+b)/2>=through && (a+b)/2<endMs){
+        const a=from+Math.round(item.start*1000),b=from+Math.round(item.end*1000),mid=(a+b)/2;
+        if(mid>=startMs&&mid<endMs)inside.push(item.word);
+        if(from<=through && mid>=through && mid<endMs){
           text+=`${text && (first || !item.join) && asr.language!=='zh'?' ':''}${item.word}`;
           first=false;
         }
       }
       if(from<=through)through=Math.max(through,to);
     }
+    const speech=inside.length>0 && !onlyBoundary(inside,boundaryWords(file,startMs,endMs));
     return {speech,covered:through>=endMs,alignment:missing?'missing':text?'words':speech?'edge':'empty',
       text:!missing && through>=endMs ? text:'',receiptSha256:pin.sha256,peakBytes:r.peakBytes};
   };

@@ -154,8 +154,12 @@ export async function reviewWindow({file,workflow,target,recheck,runRecheck,read
     requireResult(previous && (previous.pass===2 || previous.role==='speech' || recheck.prepared && previous.pass===3),
       'Provide the previous Whisper or speech receipt for this interval');
     const proof=await readProbe(file,after,startMs,endMs,purpose,target);
-    choice=chooseWindow(witnessPlan,asr,{open:true,reason,windowMs:toMs-fromMs,
-      confirmed:proof.speech && proof.wordTiming==='words'});
+    const ask=confirmed=>chooseWindow(witnessPlan,asr,{open:true,reason,windowMs:toMs-fromMs,confirmed});
+    choice=ask(proof.speech && proof.wordTiming==='words');
+    // Speech without word times still confirms the doubt when the next witness brings its own.
+    const timed=proof.speech && choice.role==='speech' ? ask(true) : undefined;
+    if (timed && timed.role!=='speech' && (timed.engine || recheck.prepared && asr.gpu &&
+      witnessPlan.gpu?.engines?.[asr.gpu.engine]?.roles.includes(timed.role))) choice=timed;
     if (recheck.prepared) return preparedWindow({file,history,same,target,previous,reason,role:choice.role,
       readGpuWitness,purpose,witnessPlan,save});
   }
@@ -206,7 +210,7 @@ export async function reviewWindow({file,workflow,target,recheck,runRecheck,read
       row.text=receipt.segments.map(x=>x.text).join(asr.language==='zh'?'':' ');
     }
   } catch (error) {
-    row.status=engine && !witnessPlan.request.third ? 'skipped' : 'failed';
+    row.status=engine && engine.id!==witnessPlan.request.third ? 'skipped' : 'failed';
     row.code=signal?.aborted ? 'cancelled' : error.killed ? 'timeout' :
       /^witness_[a-z_]+$/.test(error.code) ? error.code : 'cpu_window_failed';
     row.retryable=['witness_profile_changed','witness_missing','witness_binding_changed','witness_memory',

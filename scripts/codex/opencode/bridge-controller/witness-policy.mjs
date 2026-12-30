@@ -234,7 +234,13 @@ export function fileRoute(plan, file, recognized = false) {
   const origin = tagged ? 'track' : language ? 'whisper' : null;
   const selected = engines.filter(e => !request.third || e.id === request.third);
   const compatible = selected.filter(e => !language || e.languages.includes(language));
-  const allowed = language ? compatible.filter(e => e.bindingSha256).map(e => e.id) : [];
+  // An explicit third pass changes only the roles it can serve; the profile keeps the rest.
+  const explicit = engines.find(e => e.id === request.third);
+  const retained = explicit && language
+    ? Object.entries(plan.rules[language] ?? {}).filter(([role]) => !explicit.roles.includes(role)).map(([,id]) => id)
+    : [];
+  const allowed = language ? engines.filter(e => e.bindingSha256 && e.languages.includes(language) &&
+    (compatible.includes(e) || retained.includes(e.id))).map(e => e.id) : [];
   const conflict = language && request.language && language !== request.language;
   let reason;
   if (conflict) reason = 'witness_language_mismatch';
@@ -256,8 +262,9 @@ export function chooseWindow(plan, route, {open,reason,confirmed,windowMs}) {
   if (route.blocked || !route.language) return {skip:route.reason};
   const role = !confirmed || reason === 'speech' ? 'speech' :
     reason === 'term' ? 'term' : windowMs <= plan.shortMs ? 'short' : 'words';
-  const key = plan.request.third ?? plan.rules[route.language]?.[role];
-  const engine = plan.engines.find(e => e.id === key);
+  const explicit = plan.engines.find(e => e.id === plan.request.third);
+  const key = explicit?.roles.includes(role) ? explicit.id : plan.rules[route.language]?.[role];
+  const engine = explicit?.id === key ? explicit : plan.engines.find(e => e.id === key);
   if (!engine) return {role,skip:route.reason ?? 'no_rule'};
   if (!route.allowed.includes(key)) return {role,skip:engine.unavailable ??
     (engine.bindingSha256 ? 'witness_language_unsupported' : 'witness_disabled')};
