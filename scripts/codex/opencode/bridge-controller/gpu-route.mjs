@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { omissionDetection, omissionsReadTool, readOwnedOmissions } from './asr-omissions.mjs';
+import { validGpuChoice } from './witness-policy.mjs';
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const cueId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -9,7 +10,8 @@ const session = /^ses_[a-z0-9]{1,128}$/i;
 // shortcut: the broker owns the model list and refuses a model it does not serve at acquire, upgrade to its catalog if a session must be refused earlier.
 export const gpuRouteProviders = Object.freeze(['strata']);
 const scope = { profileId: 'default', sessionId: null };
-const rowKeys = ['mediaPath', 'requestId', 'jobId', 'documentId', 'draftRevision', 'cueCount', 'revision', 'status', 'reasonCode'];
+const rowKeys = ['mediaPath', 'requestId', 'jobId', 'documentId', 'draftRevision', 'cueCount', 'revision', 'status', 'reasonCode',
+  'witnessSha256','witnessCode','draftSha256'];
 const error = (code, message) => Object.assign(Error(message), { code });
 const unavailable = message => error('gpu_unavailable', message);
 const unsettled = message => error('gpu_settlement_unconfirmed', message);
@@ -48,27 +50,35 @@ function approvedFiles(workflow) {
   if (workflow.compute !== 'gpu' || !uuid.test(workflow.workflowId) || !['ru', 'russian'].includes(workflow.targetLanguage) ||
     !Array.isArray(workflow.files) || workflow.files.length < 1 || workflow.files.length > 16)
     throw unavailable('The dedicated Whisper route requires a bounded list of local source files and Russian output.');
-  return workflow.files.map(({ mediaPath, streamIndex, sourceLanguage, sourceLanguageTagged, sourceRevision }, index) => {
+  return workflow.files.map(({ mediaPath, streamIndex, sourceLanguage, sourceLanguageTagged, sourceRevision,asr }, index) => {
     // Only a source without a track tag goes to Whisper without a language, so it detects the language from speech.
     const tagged = sourceLanguageTagged !== false;
     if (!isAbsolute(mediaPath) || !Number.isSafeInteger(streamIndex) || streamIndex < 0 ||
       (tagged && !/^[a-z]{2}$/.test(sourceLanguage)) || !sha256.test(sourceRevision))
       throw unavailable('The GPU source must have a physical path, exact audio stream and source revision.');
+    const selection=asr?.gpu;
+    if (selection && (!tagged || !validGpuChoice(selection) ||
+        selection.profileSha256!==workflow.witnessPlan?.gpu?.profileSha256 ||
+        selection.coverage==='omissions' && !workflow.detectAsrOmissions))
+      throw unavailable('Invalid GPU witness admission.');
     return { mediaPath, streamIndex, ...(tagged ? { sourceLanguage } : { sourceLanguageTagged: false }), sourceRevision,
+      ...(selection && {witnesses:selection}),
       requestId: requestId(workflow.workflowId, index) };
   });
 }
 
 // Schemas 1 and 2 are the saved admissions of older bridges; a file names a language exactly when its source does.
-function planMatches(plan, { workflowId, detectAsrOmissions }, expected) {
-  return [1, 2, 3].includes(plan?.schema) && plan.detectAsrOmissions === detectAsrOmissions &&
+function planMatches(plan, { workflowId, detectAsrOmissions,purpose }, expected) {
+  const routed=expected.some(f=>f.witnesses);
+  return (routed ? plan?.schema===4 && plan.purpose===purpose : [1, 2, 3].includes(plan?.schema)) &&
+    plan.detectAsrOmissions === detectAsrOmissions &&
     plan.batchId === workflowId && plan.targetLanguage === 'ru' &&
     Array.isArray(plan.files) && plan.files.length === expected.length &&
     plan.files.every((file, index) => {
       const source = expected[index];
       return file && file.mediaPath === source.mediaPath && file.streamIndex === source.streamIndex &&
         file.sourceLanguage === source.sourceLanguage && file.sourceRevision === source.sourceRevision &&
-        file.requestId === source.requestId;
+        file.requestId === source.requestId && JSON.stringify(file.witnesses)===JSON.stringify(source.witnesses);
     });
 }
 
@@ -94,7 +104,7 @@ function verifyTerminal(settlement, journal, state) {
   const workerError = typeof journal?.error === 'string' && journal.error.length > 0;
   const interrupted = cancelled || settlement.status === 'failed' && workerError;
   if (journal?.schema !== 1 || journal.instanceId !== state.binding.instanceId ||
-    journal.phase !== 'terminal' || journal.cancelRequested !== cancelled || journal.pending !== null ||
+    journal.phase !== 'terminal' || journal.cancelRequested !== cancelled || journal.pending !== null || journal.witnessPending ||
     journal.error != null && (!interrupted || !workerError) ||
     journal.identity?.batchId !== state.batchId || journal.identity.ownerSessionId !== state.sessionId ||
     journal.identity.planDigest !== state.planDigest || journal.identity.leaseId !== settlement.leaseId ||
@@ -109,6 +119,14 @@ function verifyTerminal(settlement, journal, state) {
     if (!file || file.mediaPath !== source.mediaPath || file.requestId !== source.requestId ||
       !ownsRow(file, journal.files[index]) || file.jobId != null && (!uuid.test(file.jobId) || seenJobs.has(file.jobId.toLowerCase())))
       throw unsettled('A GPU file outcome has an ambiguous job or source identity.');
+    const hasProof=typeof file.witnessSha256==='string' && sha256.test(file.witnessSha256);
+    const skipped=typeof file.witnessCode==='string' && /^witness_[a-z_]{1,48}$/.test(file.witnessCode);
+    if ((file.draftSha256!==undefined && (state.plan.schema!==4 || !isReady(file) ||
+          typeof file.draftSha256!=='string' || !sha256.test(file.draftSha256))) ||
+        (!source.witnesses && (file.witnessSha256!==undefined || file.witnessCode!==undefined)) ||
+        (file.witnessSha256!==undefined && (!hasProof || file.witnessCode!==undefined)) ||
+        (file.witnessCode!==undefined && !skipped) || (source.witnesses && isReady(file) && !hasProof && !skipped))
+      throw unsettled('The witness status does not match the admitted source.');
     if (isReady(file)) readyCount++;
     else if (!knownFailure(file) && !emptyDraft(file) && !interruptedJob(file))
       throw unsettled('A GPU file outcome is not a verified isolated failure or ready draft.');
@@ -173,6 +191,8 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       throw unsettled('The requested draft is outside the owned dedicated GPU binding.');
     return connectDraft({
       batchId: state.batchId, binding: state.binding, file: registered, signal: context?.signal,
+      ...(registered.draftSha256 && {identity:{batchId:state.batchId,ownerSessionId:state.sessionId,
+        planDigest:state.planDigest,leaseId:state.terminalLeaseId}}),
       exportJobId: options.exportJobId,
     });
   }
@@ -242,6 +262,7 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
         let prepared;
         try {
           prepared = await provision({ batchId: workflow.workflowId, targetLanguage: 'ru', files, detectAsrOmissions,
+            ...(files.some(f=>f.witnesses) && {purpose:workflow.purpose}),
             signal: context?.signal });
         } catch (cause) {
           if (cause?.name === 'AbortError') throw cause;
@@ -276,7 +297,9 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       // saved admission by status unless an explicit start proved the prior refusal.
       // A bridge batch is a walk-away run: it is never preemptible, so an orchestrator or child
       // chat that arrives while the batch waits on the lease cannot cancel it.
-      const startBinding = { ...brokerBinding, preemptible: false, signal: undefined };
+      // A multi-engine batch can exceed the client's one-hour default. Match Direct's bounded wait.
+      const startBinding = { ...brokerBinding, preemptible: false, signal: undefined,
+        ...(state.plan.schema === 4 && { deadlineMs: 6 * 3_600_000 }) };
       let settlement;
       let journal;
       try {
@@ -349,7 +372,8 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
       }
       // A detached start owns the final readback too. A later status call remains cancellable.
       const result = await readOutcomes(state, settlement, files, detectAsrOmissions, firstAttempt ? undefined : context?.signal);
-      await save({ ...state, phase: 'settled', startFailure: undefined, terminalFiles: settlement.files });
+      await save({ ...state, phase: 'settled', startFailure: undefined, terminalFiles: settlement.files,
+        ...(state.plan.schema===4 && {terminalLeaseId:settlement.leaseId,submitOutcome:settlement.submitOutcome}) });
       return result;
     },
 
@@ -375,7 +399,9 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
           } });
           continue;
         }
-        const client = await connectDraft({ batchId: state.batchId, binding: state.binding, file, signal });
+        const client = await connectDraft({ batchId: state.batchId, binding: state.binding, file, signal,
+          ...(file.draftSha256 && {identity:{batchId:state.batchId,ownerSessionId:state.sessionId,
+            planDigest:state.planDigest,leaseId:settlement.leaseId}}) });
         const draft = await client.readDraft({ jobId: file.jobId, revision: file.draftRevision });
         // The document is the receipt of the language Whisper detected from speech for a plan file that named none.
         const detected = state.plan.files[index].sourceLanguage === undefined && /^[a-z]{2}$/.test(draft.sourceLanguage ?? '');
@@ -390,6 +416,9 @@ export function createGpuRoute({ resolveLocalRoute, provision, broker, readBroke
         }
         outcomes.push({
           mediaPath: file.mediaPath,
+          ...(file.witnessSha256 && {gpuReceipt:{sha256:file.witnessSha256,leaseId:settlement.leaseId,
+            ownerSessionId:state.sessionId,planDigest:state.planDigest}}),
+          ...(file.witnessCode && {gpuSkip:file.witnessCode}),
           ...(detected ? { detectedSourceLanguage: draft.sourceLanguage } : {}),
           ...(omissions === undefined ? {} : { omissionDetection: omissions }),
           draft: {
@@ -416,12 +445,12 @@ const draftOperations = new Map([
   ['llplayer_export_subtitles', 'export.subtitles'],
 ]);
 
-export function createGpuDraftConnector({ connect, createClient }) {
-  return async function connectDraft({ binding, file, exportJobId, signal }) {
+export function createGpuDraftConnector({ connect, createClient, readSnapshot }) {
+  return async function connectDraft({ binding, file, exportJobId, signal, identity }) {
     if (!isReady(file) || !isAbsolute(file.mediaPath) || exportJobId != null && !uuid.test(exportJobId))
       throw unsettled('The dedicated publication job or export binding is invalid.');
     const destination = join(dirname(file.mediaPath), basename(file.mediaPath, extname(file.mediaPath)) + '.ru.srt');
-    const request = await connect(binding, signal);
+    const request = file.draftSha256 ? await readSnapshot({binding,file,identity}) : await connect(binding, signal);
     let exportId = exportJobId;
     async function call(name, args) {
       if (args.sessionId != null) throw unsettled('The dedicated GPU ControlHost has no desktop session.');

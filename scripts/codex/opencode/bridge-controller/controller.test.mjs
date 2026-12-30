@@ -146,13 +146,13 @@ function dedicatedRoute(documentLanguage) {
   return { route, context };
 }
 
-async function translatedReview(t, pairs) {
+async function translatedReview(t, pairs, options = {}) {
   const time = i => `00:${String(Math.floor(i/10)).padStart(2,'0')}:${String(i%10*6).padStart(2,'0')}`;
   const sourceCues = pairs.map(([text],i)=>({text, start:time(i), end:time(i+1),
     cueId:`d41fc354-14cb-4852-9ae9-${String(i+1).padStart(12,'0')}`}));
   const f = await fixture(t,{sourceCues});
   const b = f.create();
-  const {workflowId,files:[{draftId}]} = await b.start(request('cpu'),owner);
+  const {workflowId,files:[{draftId}]} = await b.start({...request('cpu'),...options},owner);
   const ref = {workflowId,draftId};
   let offset=0, state;
   do {
@@ -393,6 +393,120 @@ test('review cursor follows actual text coverage through an edit and a restart, 
   assert.equal((await b.review({...current,offset:0,preflight:true},owner)).ready,true);
 });
 
+test('a missing named CPU witness or injected command cannot start the main job', async t => {
+  const f = await sourceSrtFixture(t);
+  const start = witnesses => f.create().start({ ...request('gpu'), mediaPaths:[f.mediaPath], witnesses }, owner);
+  await assert.rejects(start({mode:'sequential',third:'cohere-2'}), {code:'witness_disabled'});
+  await assert.rejects(start({mode:'auto',command:'untrusted.exe'}), {code:'witness_invalid'});
+  assert.deepEqual(f.calls, []);
+});
+
+test('ASR: an unreadable mandatory CPU profile cannot permanently pin a new job to a missing digest',async t=>{
+  const cpu={};
+  const f=await sourceSrtFixture(t,{witnessSettings:{cpu}});
+  cpu.configDirectory=f.directory;
+  const start=mode=>f.create().start({...request('gpu'),mediaPaths:[f.mediaPath],witnesses:{mode}},owner);
+  for (const mode of ['auto','single'])
+    await assert.rejects(start(mode),{code:'witness_profile_unavailable'});
+  const path=join(f.directory,'LLPlayer.Recognition.json');
+  await writeFile(path,'{"ASREngine":');
+  await assert.rejects(start('auto'),{code:'witness_profile_unavailable'});
+  assert.deepEqual(f.calls,[]);
+  assert.deepEqual(await f.store.claimKeys(),[]);
+  const profile='\uFEFF{"ASREngine":"FasterWhisper"}';
+  await writeFile(path,profile);
+  const {workflowId}=await start('auto');
+  assert.equal((await f.store.read(workflowId)).witnessPlan.whisperProfileSha256,sha256(profile));
+  assert.deepEqual(f.calls,['gpu']);
+});
+
+test('ASR: track tags, missing evidence and detected speech stay separate across one course', async t => {
+  const f = await fixture(t, {async inspectMedia(mediaPath) {
+    const tag = mediaPath.endsWith('1.mp4') ? 'ru' : mediaPath.endsWith('2.mp4') ? 'zh' : null;
+    return {mediaPath, sourceRevision:'e'.repeat(64), streamIndex:1, sourceLanguage:tag ?? 'en', sourceLanguageTagged:!!tag};
+  }});
+  const mediaPaths = [1,2,3].map(i => join(f.directory,`input ${i}.mp4`));
+  const result = await f.create().start({...request('gpu'),mediaPaths,witnesses:{mode:'auto'}},owner);
+  assert.deepEqual(result.files.map(file => file.asr?.language),['ru','zh',null]);
+  assert.equal(result.files[2].asr.reason,'language_unknown');
+  assert.deepEqual(f.calls,['gpu']);
+  const g = await sourceSrtFixture(t,{detectedSourceLanguage:'en',sourceLanguageTagged:false});
+  const detected = await g.create().start({...request('cpu'),mediaPaths:[g.mediaPath],witnesses:{}},owner);
+  assert.equal(detected.files[0].asr.origin,'whisper');
+  assert.equal(detected.files[0].asr.language,'en');
+});
+
+test('ASR: unsupported modes and a conflicting source language fail before admission', async t => {
+  const f = await sourceSrtFixture(t);
+  const start = witnesses => f.create().start({ ...request('gpu'), mediaPaths:[f.mediaPath], witnesses }, owner);
+  for (const [witnesses,code] of [[{mode:'parallel'},'witness_parallel_unavailable'],
+    [{primary:'other'},'witness_primary_unavailable'],[{second:'other'},'witness_second_unavailable'],
+    [{fourth:'other'},'witness_gpu_unavailable'],[{language:'ru'},'witness_language_mismatch']])
+    await assert.rejects(start(witnesses), {code});
+  assert.deepEqual(f.calls,[]);
+});
+
+test('ASR: a legacy job stays legacy and a changed policy cannot start another job',async t => {
+  const f = await fixture(t);
+  const old = await f.create().start(request('cpu'),owner);
+  assert.equal('witnesses' in old,false);
+  const conflict = await f.create().start({...request('cpu'),witnesses:{mode:'auto'}},owner);
+  assert.equal(conflict.error?.code,'witness_conflict');
+  assert.equal(conflict.workflowId,old.workflowId);
+  assert.equal('witnessPlan' in await f.store.read(old.workflowId),false);
+  assert.deepEqual(f.calls,['cpu']);
+});
+
+test('ASR: owner can explicitly accept the actual language on the deferred draft without changing policy or recognizing again', async t=>{
+  const f=await sourceSrtFixture(t,{sourceLanguageTagged:false,detectedSourceLanguage:'ru'});
+  const start=await f.create().start({...request('cpu'),mediaPaths:[f.mediaPath],witnesses:{language:'en'}},owner);
+  const {workflowId,files:[{draftId}]}=start;
+  assert.equal(start.files[0].status,'needsReview');
+  const query={action:'find',workflowId};
+  const found=await f.create().status(query,owner);
+  const resume={action:'resume',workflowId,expectedVersion:found.version};
+  const held=await f.create().status(resume,owner);
+  assert.equal(held.files[0].status,'needsReview');
+  const accept={...resume,draftId,expectedVersion:held.version,acceptDetectedLanguage:'ru'};
+  await assert.rejects(f.create().status({...accept,acceptDetectedLanguage:'en'},owner),/language/);
+  await assert.rejects(f.create().status({...accept,expectedVersion:found.version},owner),/version/);
+  await assert.rejects(f.create().status({...accept,action:'redo'},owner),/language/);
+  const continued=await f.create().status(accept,owner);
+  assert.equal(continued.files[0].status,'awaitingTranslation');
+  assert.deepEqual(continued.witnesses,found.witnesses);
+  assert.equal(continued.files[0].asr.acceptedLanguage,'ru');
+  assert.equal(continued.files[0].draftId,draftId);
+  assert.equal((await f.create().read({workflowId,draftId,offset:0},owner)).cues.length,2);
+  assert.deepEqual(f.calls,['cpu']);
+});
+
+test('339: a saved ASR route survives transfer and redo without loading the changed catalog',async t => {
+  const settings = {};
+  const f = await sourceSrtFixture(t,{witnessSettings:settings});
+  const args = {...request('cpu'),mediaPaths:[f.mediaPath],witnesses:{mode:'auto'}};
+  const started = await f.create().start(args,owner);
+  const {workflowId,files:[{draftId}]} = started;
+  const before = (await f.store.read(workflowId)).witnessPlan;
+  settings.witnessProfile = join(f.directory,'not-installed.json');
+  const find = () => f.create().status({workflowId,action:'find'},another);
+  const found = await find();
+  assert.equal(found.witnesses?.mode,'auto');
+  assert.equal(found.files[0].asr.origin,'track');
+  assert.equal(found.files[0].asr.actual,'single');
+  assert.deepEqual(await f.create().start({...args,witnesses:{}},owner),started);
+  const refused = await f.create().start({...args,witnesses:{mode:'single'}},owner);
+  assert.equal(refused.error?.code,'witness_conflict');
+  assert.deepEqual(refused.witnesses,started.witnesses);
+  assert.equal((await find()).version, found.version);
+  const moved = await f.create().status({workflowId,action:'resume',expectedVersion:found.version},another);
+  assert.equal(moved.files[0].draftId,draftId);
+  const redo = await f.create().status({workflowId,action:'redo',draftId,expectedVersion:moved.version},another);
+  assert.notEqual(redo.files[0].draftId,draftId);
+  assert.deepEqual(redo.witnesses,started.witnesses);
+  assert.deepEqual((await f.store.read(workflowId)).witnessPlan,before);
+  assert.deepEqual(f.calls,['cpu']);
+});
+
 test('339: review handoff at 288 preserves joined phrases and rejects stale readback across chats', async t=>{
   const pairs=Array.from({length:290},()=>['Another step.', 'Ещё шаг.']);
   pairs[286]=['I use the brush', 'Беру кисть,'];
@@ -422,6 +536,19 @@ test('339: review handoff at 288 preserves joined phrases and rejects stale read
   assert.deepEqual(page.reviewCursor,{offset:288});
   assert.deepEqual((await f.create().status({workflowId},owner)).files[0].reviewCursor,{offset:288});
   assert.equal((await b.review({...fresh,offset:288},owner)).reviewCursor,null);
+});
+
+test('339: automatic ASR keeps cursor 288, old replies fenced, one primary admission', async t => {
+  const pairs=Array.from({length:290},()=>['Another step.', 'Ещё шаг.']);
+  const {f,b,ref,expectedRevision}=await translatedReview(t,pairs,{witnesses:{mode:'auto'}});
+  for(let offset=0;offset<288;offset+=16) await b.review({...ref,offset,expectedRevision},owner);
+  const {workflowId}=ref;
+  const found=await f.create().status({workflowId,action:'find'},another);
+  const moved=await f.create().status({workflowId,action:'resume',expectedVersion:found.version},another);
+  assert.equal(moved.witnesses?.primary,'whisper');
+  assert.deepEqual(moved.files[0].reviewCursor,{offset:288});
+  await assert.rejects(b.review({...ref,offset:288,expectedRevision},another),/revision/);
+  assert.deepEqual(f.calls,['cpu']);
 });
 
 test('a bounded readback joins a corrected sentence without crediting the unseen next page',async t=>{
@@ -740,7 +867,7 @@ test('foreign text blocks publication until the exact cue is fixed and its curre
 
 test('a later SHA-bound correction can remove a repaired cue from a completed revision', async t => {
   const f = await fixture(t, {
-    async readProbe() { return {speech:false,sha256:'d'.repeat(64)}; },
+    async readProbe() { return {speech:false,wordTiming:'empty',sha256:'d'.repeat(64)}; },
     async publishReviewed({ cues, expectedPath, previousSha256 }) {
       return { path: expectedPath, sha256: (previousSha256 ? 'c' : 'b').repeat(64), cueCount: cues.length,
         ...(previousSha256 ? { previousSha256 } : {}) };
@@ -1247,7 +1374,7 @@ test('review retimes and inserts cues, then an explicit correction links exact p
 });
 
 test('confirmed deletion of every suspect cue yields no SRT', async t => {
-  const f = await fixture(t,{async readProbe() { return {speech:false,sha256:'d'.repeat(64)}; }});
+  const f = await fixture(t,{async readProbe() { return {speech:false,wordTiming:'empty',sha256:'d'.repeat(64)}; }});
   const { workflowId, files: [{ draftId }] } = await f.create().start(request('cpu'), owner);
   const ref = { workflowId, draftId, offset: 0 };
   const { pageToken } = await f.create().read(ref, owner);

@@ -31,6 +31,7 @@ RUNTIME = (
     "index.mjs", "runtime.mjs", "controller.mjs", "journal.mjs", "cpu-route.mjs",
     "gpu-route.mjs", "gpu-provision.mjs", "publish.mjs", "translation-pages.mjs",
     "review.mjs", "review-publication.mjs", "quality.mjs", "asr-omissions.mjs", "package.json",
+    "witness-policy.mjs", "witness-window.mjs", "witness-g0.json", "witness-cpu.py", "witness-tiny.mjs",
 )
 DOCUMENTS = (Path("AGENTS.md"),) + tuple(
     Path(".opencode/skills") / name / "SKILL.md"
@@ -44,6 +45,7 @@ SKILL_SUPPORT = (
     Path(".opencode/skills/llplayer-batch-translation/assets/orchestrator-prompt.md"),
     Path(".opencode/skills/llplayer-batch-translation/assets/receipt-template.md"),
     Path(".opencode/skills/llplayer-batch-translation/references/asr-profile.md"),
+    Path(".opencode/skills/llplayer-batch-translation/references/asr-witnesses.md"),
     Path(".opencode/skills/llplayer-batch-translation/references/course-glossary.md"),
     Path(".opencode/skills/llplayer-batch-translation/references/course-runbook.md"),
     Path(".opencode/skills/llplayer-batch-translation/references/glossary-blender.md"),
@@ -55,6 +57,7 @@ SKILL_SUPPORT = (
 SUBTITLE_ENTRYPOINTS = (
     Path(".opencode/skills/llplayer-translate-subtitles/SKILL.md"),
     Path(".opencode/commands/subtitles.md"),
+    Path(".opencode/commands/subtitles-whisper-cohere.md"),
 )
 
 

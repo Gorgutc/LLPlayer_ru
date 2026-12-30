@@ -1,0 +1,18 @@
+{
+  "revision": "G0-20261229",
+  "evidence": "asr-engines-stage0-20261229: 74 clips, 6 EN lessons, 16 kHz; Qwen CPU: clips and L4 only",
+  "shortMs": 11000,
+  "engines": [
+    { "id": "cohere-2", "family": "cohere", "model": "cohere-transcribe-2.0", "runtime": "python", "languages": ["en","zh"], "roles": ["term","words","short"], "device": "cpu", "timing": "seconds", "join": "source", "maxMs": 120000, "peakBytes": 10909003776, "minMiB": 12288, "bundles": 1 },
+    { "id": "cohere-nano", "family": "cohere", "model": "cohere-transcribe-2.0-nano", "runtime": "python", "languages": ["en","zh"], "roles": ["term","words","short"], "device": "cpu", "timing": "seconds", "join": "source", "maxMs": 120000, "peakBytes": 4200329216, "minMiB": 5120, "bundles": 1 },
+    { "id": "gigaam", "family": "gigaam", "model": "gigaam-multilingual-v2", "runtime": "python", "languages": ["ru"], "roles": ["term","words","short"], "device": "cpu", "timing": "seconds", "join": "source", "maxMs": 120000, "peakBytes": 7795388416, "minMiB": 8192, "bundles": 1 },
+    { "id": "qwen3", "family": "qwen", "model": "qwen3-asr-1.7b+forcedaligner-0.6b", "runtime": "python", "languages": ["en"], "roles": ["short"], "device": "cpu", "timing": "seconds", "join": "source", "maxMs": 11000, "peakBytes": 15239630848, "minMiB": 16384, "bundles": 2 },
+    { "id": "tinyasr", "family": "tinyasr", "model": "tinyasr-v10+tinylid+silero", "runtime": "node", "languages": ["en","ru","zh"], "roles": ["speech","language"], "device": "cpu", "timing": "seconds", "join": "source", "maxMs": 120000, "peakBytes": 264404992, "minMiB": 512, "bundles": 1 }
+  ],
+  "rules": {
+    "en": { "speech": "tinyasr", "term": "cohere-2", "words": "cohere-2", "short": "qwen3" },
+    "ru": { "speech": "tinyasr", "term": "gigaam", "words": "gigaam", "short": "gigaam" },
+    "zh": { "speech": "tinyasr", "term": "cohere-2", "words": "cohere-2", "short": "cohere-2" }
+  },
+  "pairs": [{ "primary": "whisper", "other": "cohere-2", "device": "gpu", "observedMiB": 13785, "admitted": false }]
+}

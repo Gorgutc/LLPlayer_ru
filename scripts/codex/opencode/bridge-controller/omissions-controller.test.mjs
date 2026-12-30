@@ -211,6 +211,14 @@ test('an interval without usable word timing cannot be passed off as a spoken qu
     await assert.rejects(api.review({...args,decisions:[{...probe,noSpeech:true}]},owner),/contains speech/);
     await assert.rejects(api.review({...args,decisions:[{...probe,quote:'Сдвинь деталь.',cueId:sourceCues[0].cueId}]},owner),/word/i);
   }
+  // Silence needs an empty repeat: unreliable word times withhold it even without a word inside.
+  const {api}=fixture([candidate(0)],async()=>({speech:false,wordTiming:'missing',words:[]}));
+  const ref=await translated(api);
+  await api.omissions(ref,owner);
+  const probe={id:'asr:0',receiptId:'958addec-19f6-4c34-91fd-f2485078a1ed'};
+  const args={...ref,preflight:true};
+  assert.equal((await api.review({...args,probe},owner)).wordTiming,'missing');
+  await assert.rejects(api.review({...args,decisions:[{...probe,noSpeech:true}]},owner),/conflicts/);
 });
 
 test('a confirmed gap requires a verified window and the actual restored text in the current revision', async () => {
@@ -248,7 +256,7 @@ test('a confirmed gap requires a verified window and the actual restored text in
 });
 
 test('no proposals cannot hide a long gap, and a verified silent interval needs no fake subtitle', async () => {
-  const {api}=fixture([],async()=>({speech:false,sha256:'d'.repeat(64)}));
+  const {api}=fixture([],async()=>({speech:false,wordTiming:'empty',sha256:'d'.repeat(64)}));
   const ref=await translated(api);
   const edit=await api.edit({...ref,changes:[{kind:'insert',start:11000,end:12000,text:'Далее.',afterCueId:sourceCues[0].cueId}]},owner);
   const current={...ref,expectedRevision:edit.files[0].reviewRevision};

@@ -113,7 +113,27 @@ function absoluteSegments(raw, start, end) {
   });
 }
 
-export async function recheckWindow(argv, { settingsPath = installedSettings, run = execute } = {}) {
+async function whisperProfile(settings, language, expectedProfileSha256) {
+  const cpuDirectory = await physical(settings.cpu?.configDirectory, 'directory');
+  const profileRaw = await readFile(join(cpuDirectory, 'LLPlayer.Recognition.json'));
+  if (expectedProfileSha256!==undefined && sha(profileRaw)!==expectedProfileSha256)
+    throw Object.assign(Error('The accepted CPU Whisper profile changed'),{code:'witness_profile_changed'});
+  const profile = parseJson(profileRaw);
+  const nativeArgs = profileArguments(profile, language);
+  const config = profile.FasterWhisper;
+  const engine = await physical(config.ManualEnginePath, 'file');
+  requireValue(basename(engine).toLowerCase() === 'faster-whisper-xxl.exe', 'The local XXL engine is required');
+  const modelRoot = await physical(config.ManualModelDir, 'directory');
+  const modelDir = await physical(join(modelRoot, 'faster-whisper-' + config.Model), 'directory');
+  for (const name of ['config.json', 'model.bin', 'preprocessor_config.json', 'tokenizer.json', 'vocabulary.json']) {
+    const local = await physical(join(modelDir, name), 'file');
+    requireValue(within(modelRoot, local) && (await stat(local)).size > 0, 'The local model is incomplete');
+  }
+  return {profileRaw,config,nativeArgs,engine,modelRoot};
+}
+
+export async function recheckWindow(argv, { settingsPath = installedSettings, run = execute,
+  witness, capturePcm = false, expectedSourceSha256, expectedProfileSha256, signal } = {}) {
   const test = argv.at(-1) === '--test';
   const requested = parseWindow(test ? argv.slice(0,-1) : argv);
   const settings = parseJson(await readFile(settingsPath));
@@ -126,24 +146,16 @@ export async function recheckWindow(argv, { settingsPath = installedSettings, ru
     roots.some(root => within(root, mediaPath)) && testRoots.some(root => within(root, mediaPath)) === test,
   'Use the exact original under a configured media root. Use --test only with a configured test clip.');
 
-  const cpuDirectory = await physical(settings.cpu?.configDirectory, 'directory');
-  const profileRaw = await readFile(join(cpuDirectory, 'LLPlayer.Recognition.json'));
-  const profile = parseJson(profileRaw);
-  const nativeArgs = profileArguments(profile, requested.language);
-  const config = profile.FasterWhisper;
-  const engine = await physical(config.ManualEnginePath, 'file');
-  requireValue(basename(engine).toLowerCase() === 'faster-whisper-xxl.exe', 'The local XXL engine is required');
-  const modelRoot = await physical(config.ManualModelDir, 'directory');
-  const modelDir = await physical(join(modelRoot, 'faster-whisper-' + config.Model), 'directory');
-  for (const name of ['config.json', 'model.bin', 'preprocessor_config.json', 'tokenizer.json', 'vocabulary.json']) {
-    const local = await physical(join(modelDir, name), 'file');
-    requireValue(within(modelRoot, local) && (await stat(local)).size > 0, 'The local model is incomplete');
-  }
+  const whisper = witness ? null : await whisperProfile(settings,requested.language,expectedProfileSha256)
+    .catch(error=>{
+      if (capturePcm && error.code==='ENOENT') error.code='witness_missing';
+      throw error;
+    });
   const ffprobe = await physical(settings.ffprobe, 'file');
   const ffmpeg = await physical(join(dirname(ffprobe), 'ffmpeg.exe'), 'file');
   const { stdout } = await run(ffprobe, ['-v', 'error', '-protocol_whitelist', 'file', '-select_streams', 'a',
     '-show_entries', 'format=duration:stream=index:stream_disposition=default', '-of', 'json', mediaPath],
-  { ...options, timeout: 20_000 });
+  { ...options, signal, timeout: 20_000 });
   const streamIndex = selectStream(JSON.parse(stdout), requested.streamIndex, requested.end);
 
   const state = await physical(settings.stateDirectory, 'directory');
@@ -158,31 +170,49 @@ export async function recheckWindow(argv, { settingsPath = installedSettings, ru
   const receiptPath = join(outputDirectory, 'receipt.json');
   const sourceInfo = await stat(mediaPath, { bigint: true });
   const sourceSha256 = await fileHash(mediaPath);
+  requireValue(expectedSourceSha256===undefined || sourceSha256===expectedSourceSha256,
+    'The selected source revision changed');
   await run(ffmpeg, ['-nostdin', '-v', 'error', '-n', '-protocol_whitelist', 'file',
     '-ss', String(requested.start), '-i', mediaPath, '-t', String(requested.end - requested.start),
     '-map', '0:' + streamIndex, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', windowPath],
-  { ...options, timeout: 60_000, cwd: outputDirectory });
+  { ...options, signal, timeout: 60_000, cwd: outputDirectory });
   const after = await stat(mediaPath, { bigint: true });
   requireValue(sourceInfo.size === after.size && sourceInfo.mtimeNs === after.mtimeNs &&
     sourceInfo.ctimeNs === after.ctimeNs, 'The original media changed during extraction');
 
+  const source = {kind:'recognition-candidate',receiptId,purpose:test ? 'test' : 'final',mediaPath,sourceSha256,
+    streamIndex,windowStartSeconds:requested.start,windowEndSeconds:requested.end,language:requested.language,
+    outputDirectory,rawJsonPath,receiptPath};
+  const save = async result => {
+    const body = `${JSON.stringify(result,null,2)}\n`;
+    await writeFile(receiptPath,body,{flag:'wx'});
+    return witness || capturePcm ? {...result,receiptSha256:sha(body)} : result;
+  };
+  if (witness || capturePcm) {
+    const inSource = settingsPath !== installedSettings &&
+      import.meta.url.endsWith('/bridge-controller/project/.opencode/skills/llplayer-subtitles/recheck-window.mjs');
+    const {pcmFor,runWitness} = inSource ? await import('../../../../witness-window.mjs') :
+      await import('../../bridge-controller/witness-window.mjs');
+    const pcm = await pcmFor(windowPath);
+    requireValue(Math.abs(pcm.length/2-(requested.end-requested.start)*16000)<=16,'Incomplete CPU audio window');
+    if (witness) return save(await runWitness({settings,witness,source,pcm,run,signal}));
+    Object.assign(source,{pcmSha256:sha(pcm),samples:pcm.length/2});
+  }
+  const {profileRaw,config,nativeArgs,engine,modelRoot} = whisper;
   const args = [windowPath, '--output_dir', outputDirectory, '--output_format', 'json', '--verbose', 'False',
     '--word_timestamps', 'True', '--beep_off', '--model', config.Model, '--model_dir', modelRoot,
     ...nativeArgs, '--initial_prompt', 'None'];
   if (requested.language !== 'auto') args.push('--language', requested.language);
-  await run(engine, args, { ...options, timeout: 480_000, cwd: outputDirectory, env: {
-    ...process.env, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1', PYTHONIOENCODING: 'utf-8',
+  await run(engine, args, { ...options, signal, timeout: 480_000, cwd: outputDirectory, env: {
+    ...process.env, CUDA_VISIBLE_DEVICES:'-1', HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1', PYTHONIOENCODING: 'utf-8',
   } });
   const rawJson = await readFile(rawJsonPath);
   const raw = parseJson(rawJson);
-  const result = {
-    kind: 'recognition-candidate', receiptId, purpose: test ? 'test' : 'final', mediaPath, sourceSha256, streamIndex,
-    windowStartSeconds: requested.start, windowEndSeconds: requested.end, language: raw.language ?? null,
+  return save({
+    ...source, language: raw.language ?? null,
     profileSha256: sha(profileRaw), nativeArgs: args, rawJsonSha256: sha(rawJson),
-    segments: absoluteSegments(raw, requested.start, requested.end), outputDirectory, rawJsonPath, receiptPath,
-  };
-  await writeFile(receiptPath, JSON.stringify(result, null, 2) + '\n', { flag: 'wx' });
-  return result;
+    segments: absoluteSegments(raw, requested.start, requested.end),
+  });
 }
 
 if (process.argv[1] && relative(resolve(process.argv[1]), script) === '') {
