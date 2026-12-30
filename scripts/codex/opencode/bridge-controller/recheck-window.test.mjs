@@ -660,15 +660,18 @@ test('only the neighbour cues boundary words inside a pause are not missed speec
       {cueId:'b',start:'00:00:09.730',end:'00:00:11.000',text:"Let's try to loft these."}]}};
     return {r,file,read:runtime.createProbeReader(f.stateDirectory)};
   };
+  const gap={scope:'speech_check',key:'gap:8000'}, removed={scope:'speech_check',key:'removed:1'};
   const bleed=await run([{start:2.8,end:3.2,word:'smaller.'},{start:4,end:4.45,word:"Let's"}]);
-  const pause=await bleed.read(bleed.file,bleed.r.receiptId,8000,9730);
+  const pause=await bleed.read(bleed.file,bleed.r.receiptId,8000,9730,'final',gap);
   assert.equal(pause.speech,false);
   assert.equal(pause.wordTiming,'empty');
+  // The same words under another item (a removed cue, a detector candidate) stay speech of its own.
+  assert.equal((await bleed.read(bleed.file,bleed.r.receiptId,8000,9730,'final',removed)).speech,true);
   // Without the source cues the same words stay speech: the attribution needs the neighbours.
-  assert.equal((await bleed.read({...bleed.file,draft:undefined},bleed.r.receiptId,8000,9730)).speech,true);
+  assert.equal((await bleed.read({...bleed.file,draft:undefined},bleed.r.receiptId,8000,9730,'final',gap)).speech,true);
   // A word of its own inside the interval keeps every word, boundary words included.
   const own=await run([{start:2.8,end:3.2,word:'smaller.'},{start:3.3,end:3.6,word:'Hello'}]);
-  const mixed=await own.read(own.file,own.r.receiptId,8000,9730);
+  const mixed=await own.read(own.file,own.r.receiptId,8000,9730,'final',gap);
   assert.equal(mixed.speech,true);
   assert.deepEqual(mixed.words.map(w=>w.text),['smaller.','Hello']);
 });

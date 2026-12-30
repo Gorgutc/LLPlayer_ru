@@ -182,8 +182,11 @@ test('GPU witnesses: read only settled, scoped evidence after the mandatory chec
   assert.equal((await proof()).speech,false);
   // The next cue's own first word heard a little early is not speech inside the checked interval either.
   await set(payload);
+  // The next cue's own first word heard a little early is not speech inside a timeline gap; under any
+  // other item the same word stays speech.
   file.draft.sourceCues=[{cueId:randomUUID(),start:'00:00:01.350',end:'00:00:01.600',text:'two.'}];
-  assert.equal((await proof()).speech,false);
+  assert.equal((await reader(file,'test',{...target,kind:'timelineGap'})).speech,false);
+  assert.equal((await proof()).speech,true);
   delete file.draft.sourceCues;
   assert.equal((await proof()).speech,true);
   for(const changed of [{device:'cpu'},{remaining:1},{streamIndex:1},{jobId:randomUUID()},{purpose:'final'},

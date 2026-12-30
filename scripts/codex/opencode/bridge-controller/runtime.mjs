@@ -140,9 +140,10 @@ export function createProbeReader(stateDirectory) {
         for (const word of segment.words) record(word,true);
       } else if (segment.text.trim()) record(segment,false);
     }
-    // Only the neighbour cues' boundary words inside the interval: the engines merely disagree
-    // about where those words start or end, so the interval holds no speech of its own.
-    if (!missing && onlyBoundary(words.map(w => w.text), boundaryWords(file,startMs,endMs))) intervals.length = words.length = 0;
+    // A timeline gap (`gap:` item) holding only the neighbour cues' boundary words holds no speech of its
+    // own: the engines merely disagree about where those words start or end. Other items keep every word.
+    if (!missing && target?.key?.startsWith('gap:') && onlyBoundary(words.map(w => w.text), boundaryWords(file,startMs,endMs)))
+      intervals.length = words.length = 0;
     const wordTiming = missing ? 'missing' : words.length ? 'words' : 'empty';
     requireValue(!v2 || wordTiming==='words' || target?.checkOverlapOnly,
       'No complete witness words in this interval; the issue remains open.');
@@ -326,7 +327,7 @@ export function createDirectSnapshotReader(settingsFile,previousSettingsFile) {
 
 export function createGpuWitnessReader(settingsFile,previousSettingsFile) {
   const read=gpuEvidence(settingsFile,previousSettingsFile,'witness');
-  return async (file,purpose,{startMs,endMs})=>{
+  return async (file,purpose,{startMs,endMs,kind})=>{
     const {gpuReceipt:pin,routeBinding:binding,asr,draft}=file;
     requireValue(asr?.gpuReady && asr.gpu && pin?.draftId===file.draftId && uuid.test(binding?.requestId) &&
       binding.jobId===draft.jobId && Number.isSafeInteger(startMs) && Number.isSafeInteger(endMs) && startMs>=0 && endMs>startMs,
@@ -363,7 +364,8 @@ export function createGpuWitnessReader(settingsFile,previousSettingsFile) {
       }
       if(from<=through)through=Math.max(through,to);
     }
-    const speech=inside.length>0 && !onlyBoundary(inside,boundaryWords(file,startMs,endMs));
+    // Only a timeline gap may consist of the neighbour cues' boundary words alone.
+    const speech=inside.length>0 && !(kind==='timelineGap' && onlyBoundary(inside,boundaryWords(file,startMs,endMs)));
     return {speech,covered:through>=endMs,alignment:missing?'missing':text?'words':speech?'edge':'empty',
       text:!missing && through>=endMs ? text:'',receiptSha256:pin.sha256,peakBytes:r.peakBytes};
   };

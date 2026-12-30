@@ -278,7 +278,7 @@ export async function resolveItems(file, enabled, decisions, readProbe, purpose,
       need(!cueId && !quote && sourceQuote === undefined && proof?.speech === false && proof.pass !== 3 &&
         proof.wordTiming === 'empty', 'Window contains speech or conflicts with the noSpeech decision.');
       if (file.gpuReceipt) {
-        const other=await readGpuWitness(file,purpose,{startMs,endMs});
+        const other=await readGpuWitness(file,purpose,{startMs,endMs,kind:item.kind});
         need(other.speech===false && other.alignment!=='missing','Conflicting or incomplete prepared GPU evidence.');
       }
       for (const row of file.asrChecks ?? []) {
