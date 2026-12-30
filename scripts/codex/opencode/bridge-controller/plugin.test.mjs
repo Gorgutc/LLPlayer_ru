@@ -51,6 +51,21 @@ test('registers only the high-level bridge interface and trusts session/model fr
   assert.equal(JSON.parse((await start.execute(args, context)).content).native, undefined);
 });
 
+test('ASR: optional closed choices are passed through the existing start operation',async () => {
+  const tools = new Map();
+  setupBridge({session:{hook(){}},tool:{transform:fn=>fn({add:t=>tools.set(t.name,t)})}},
+    {loadController:async()=>({start:args=>args})});
+  const start = tools.get('llplayer_bridge_start');
+  assert.equal(start.input.required.includes('witnesses'),false);
+  const w = start.input.properties.witnesses;
+  assert.equal(w?.additionalProperties,false);
+  assert.deepEqual(w.properties.mode.enum,['auto','single','sequential','parallel']);
+  assert.deepEqual(Object.keys(w.properties).sort(),['fourth','language','mode','primary','scenario','second','third']);
+  const args = {mediaPaths:['S:/course/only Whisper one.mp4'],compute:'gpu',targetLanguage:'ru',
+    witnesses:{scenario:'whisper-cohere',third:'cohere-nano'}};
+  assert.deepEqual(JSON.parse((await start.execute(args,{sessionID:'ses_example'})).content),args);
+});
+
 test('339: status exposes explicit workflow controls with native session only', async () => {
   const tools = new Map();
   setupBridge({ location:{directory:process.cwd()}, session:{hook(){}},

@@ -12,11 +12,14 @@ import { createGpuProvision } from './gpu-provision.mjs';
 import { createWorkflowStore } from './journal.mjs';
 import { publishTranslation } from './publish.mjs';
 import { publishSourceSrt } from './review-publication.mjs';
+import { sha } from './witness-policy.mjs';
+import { alignWitness, windowPcm } from './witness-window.mjs';
 
 const execute = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
 const nativeOrigin = 'http://127.0.0.1:1236';
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const spoken = text => text.normalize('NFC').replace(/[^\p{L}\p{N}\p{M}]/gu,'');
 const languageAliases = { eng:'en', rus:'ru', zho:'zh', chi:'zh', jpn:'ja', kor:'ko',
   deu:'de', ger:'de', fra:'fr', fre:'fr', spa:'es', ita:'it', por:'pt', ukr:'uk', pol:'pl', hin:'hi' };
 
@@ -32,9 +35,9 @@ async function json(path) {
   return JSON.parse((await readFile(path, 'utf8')).replace(/^\uFEFF/, ''));
 }
 
-// The caller supplies only the ID, never a path or an assertion about what Whisper heard.
+// The caller supplies only the ID. For routed windows the journal pins the receipt itself.
 export function createProbeReader(stateDirectory) {
-  return async (file, id, startMs, endMs, purpose = 'final') => {
+  return async (file, id, startMs, endMs, purpose = 'final', target) => {
     requireValue(typeof id === 'string' && uuid.test(id), 'Use the local CPU receipt UUID.');
     requireValue(Number.isSafeInteger(startMs) && Number.isSafeInteger(endMs) && startMs >= 0 && endMs > startMs,
       'Invalid speech interval in milliseconds.');
@@ -46,22 +49,56 @@ export function createProbeReader(stateDirectory) {
       requireValue(info.isFile() && info.size <= 4 * 1024 * 1024, 'Invalid CPU receipt size.');
       return readFile(path);
     };
-    const receipt = JSON.parse(await bytes('receipt.json'));
+    const body = await bytes('receipt.json');
+    const receipt = JSON.parse(body);
+    const v2 = receipt.version===2;
+    const check = file.asrChecks?.find(c=>c.receiptId===id && c.draftId===file.draftId);
+    if (file.asr || v2 || check) {
+      requireValue(check?.status==='done' && check.receiptSha256===sha(body) && check.scope===target?.scope &&
+        check.key===target.key && check.startMs===startMs && check.endMs===endMs &&
+        check.pass===(v2 ? 3 : 2) && check.fromMs===Math.round(receipt.windowStartSeconds*1000) &&
+        check.toMs===Math.round(receipt.windowEndSeconds*1000) && check.pcmSha256===receipt.pcmSha256 &&
+        check.rawJsonSha256===receipt.rawJsonSha256 && check.receiptId===receipt.receiptId,
+      'CPU receipt is outside the accepted draft, scope or window, or its hash changed.');
+      const pcm=windowPcm(await bytes('window.wav'));
+      requireValue(sha(pcm)===receipt.pcmSha256 && pcm.length===2*receipt.samples, 'CPU PCM hash changed.');
+    }
     requireValue((receipt.purpose ?? 'final') === purpose, 'CPU receipt purpose does not match this workflow.');
     const { windowStartSeconds: from, windowEndSeconds: to, nativeArgs: args } = receipt;
     requireValue(receipt.kind === 'recognition-candidate' && (receipt.receiptId ?? id) === id &&
       samePath(folder, receipt.outputDirectory) && samePath(file.mediaPath, receipt.mediaPath) &&
-      receipt.sourceSha256 === file.sourceRevision && receipt.streamIndex === file.streamIndex &&
-      Array.isArray(args) && args.includes('--device') && args[args.indexOf('--device')+1] === 'cpu' &&
-      args.includes('--initial_prompt') && args[args.indexOf('--initial_prompt')+1] === 'None',
+      receipt.sourceSha256 === file.sourceRevision && receipt.streamIndex === file.streamIndex,
     'CPU receipt source, track or recognition settings do not match.');
+    if (v2) {
+      requireValue(receipt.purpose===purpose && receipt.device==='cpu' && receipt.pass===3 &&
+        receipt.language===file.asr?.language && file.asr.allowed.includes(receipt.engine) &&
+        ['engine','model','bindingSha256','weightsSha256','adapterSha256','role','scope'].every(k=>check[k]===receipt[k]),
+      'CPU witness mismatch: engine, model, weights, purpose or role.');
+    } else {
+      requireValue([undefined,1].includes(receipt.version) && Array.isArray(args) &&
+        args.includes('--device') && args[args.indexOf('--device')+1] === 'cpu' &&
+        args.includes('--initial_prompt') && args[args.indexOf('--initial_prompt')+1] === 'None',
+      'Invalid CPU recognition settings.');
+    }
     requireValue(Number.isFinite(from) && Number.isFinite(to) && from >= 0 && to > from && to - from <= 120 &&
       Math.round(from*1000) <= startMs && Math.round(to*1000) >= endMs, 'CPU window must cover the entire interval.');
     const raw = await bytes('window.json');
     const sha256 = createHash('sha256').update(raw).digest('hex');
     requireValue(sha256 === receipt.rawJsonSha256, 'Recognition result hash changed.');
-    const {segments} = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''));
+    const result = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''));
+    let {segments}=result;
+    if (v2) {
+      const aligned=alignWitness(result,receipt.samples/16000);
+      requireValue(result.device==='cpu' && result.samples===receipt.samples && result.pcmSha256===receipt.pcmSha256 &&
+        result.text===receipt.text && aligned.alignment==='words' && receipt.alignment==='words',
+      'Witness did not return complete word times; no silence or quotation can be inferred.');
+      segments=[{text:result.text,words:aligned.words}];
+    }
     requireValue(Array.isArray(segments), 'Missing CPU segments.');
+    if (!v2 && target && typeof result.text==='string') {
+      requireValue(spoken(result.text)===spoken(segments.map(s=>s.text).join('')),
+        'Incomplete Whisper segment list.');
+    }
     const intervals = [], words = [];
     let missing = false;
     function record(part, timed) {
@@ -77,17 +114,22 @@ export function createProbeReader(stateDirectory) {
       const text = typeof part.word === 'string' && part.word.trim();
       requireValue(text && text.length <= 180 && !text.includes('\0'), 'Invalid CPU word.');
       const mid = (start + end) / 2;
-      if (mid >= startMs && mid < endMs) words.push({startMs:a,endMs:b,text});
+      if (mid >= startMs && mid < endMs) words.push({startMs:a,endMs:b,text,...(v2 && part.join && {join:true})});
     }
     for (const segment of segments) {
       requireValue(typeof segment?.text === 'string' && (segment.words == null || Array.isArray(segment.words)),
         'Invalid CPU segment.');
       if (segment.words?.length) {
+        if (!v2 && target && spoken(segment.text)!==spoken(segment.words.map(w=>w.word).join('')))
+          record(segment,false);
         for (const word of segment.words) record(word,true);
       } else if (segment.text.trim()) record(segment,false);
     }
     const wordTiming = missing ? 'missing' : words.length ? 'words' : intervals.length ? 'edge' : 'empty';
-    return { speech:intervals.length>0, intervals, sha256, wordTiming, words:missing ? [] : words };
+    requireValue(!v2 || wordTiming==='words' || target?.checkOverlapOnly,
+      'No complete witness words in this interval; the issue remains open.');
+    return { speech:intervals.length>0, intervals, sha256, wordTiming, words:missing ? [] : words,
+      ...(check && {engine:check.engine,model:check.model,role:check.role,pass:check.pass,receiptSha256:check.receiptSha256}) };
   };
 }
 
@@ -212,6 +254,101 @@ async function checkMissingOutput(path) {
   throw Object.assign(Error('The destination SRT already exists'), { code: 'output_exists' });
 }
 
+// The broker returns only the digest. Resolve the result under the configured worker directory.
+function gpuEvidence(settingsFile,previousSettingsFile,kind) {
+  async function bytes(settings,id) {
+    requireValue(typeof id==='string' && uuid.test(id),'Invalid GPU receipt identifier');
+    const {stateDirectory}=await json(settings);
+    requireValue(isAbsolute(stateDirectory) && !/^[/\\]{2}/.test(stateDirectory),'Invalid GPU witness directory');
+    const path=join(stateDirectory,`${kind}-${id}.json`);
+    const info=await stat(path);
+    requireValue(info.isFile() && info.size<=16*1024*1024 && samePath(path,await realpath(path)),'Invalid GPU witness file');
+    return readFile(path);
+  }
+  return async (id,pin)=>{
+    const raw=await bytes(settingsFile,id).catch(error=>{
+      if (!previousSettingsFile || error.code!=='ENOENT') throw error;
+      return bytes(previousSettingsFile,id);
+    });
+    requireValue(raw.length<=16*1024*1024 && sha(raw)===pin,'GPU witness receipt changed');
+    return JSON.parse(raw);
+  };
+}
+
+export function createDirectSnapshotReader(settingsFile,previousSettingsFile) {
+  const read=gpuEvidence(settingsFile,previousSettingsFile,'draft');
+  return async ({file,binding,identity})=>{
+    const snapshot=await read(file.requestId,file.draftSha256);
+    const {job,cues,candidates}=snapshot;
+    const summary=job?.value;
+    requireValue(snapshot.schema===1 && snapshot.instanceId===binding.instanceId &&
+      ['batchId','ownerSessionId','planDigest','leaseId'].every(k=>identity?.[k] && snapshot.identity?.[k]===identity[k]) &&
+      snapshot.requestId===file.requestId && job?.jobId===file.jobId && job.operationId==='recognition.start' &&
+      job.status==='awaitingTranslation' && job.revision===file.revision && summary?.documentId===file.documentId &&
+      summary.revision===file.draftRevision && summary.selectedCount===file.cueCount && summary.receivedCount===0 &&
+      Array.isArray(cues) && cues.length===file.cueCount && Array.isArray(candidates) &&
+      candidates.length===(summary.omissionDetection?.totalCount??0),'Direct draft is not bound to this result');
+    return async (path,body)=>{
+      if (!body && path===`/v1/jobs/${file.jobId}?profileId=default`)return structuredClone(job);
+      const draft=body?.operationId==='translation.document.read';
+      const {jobId,revision,offset,limit}=body?.arguments ?? {};
+      const list=draft?cues:candidates;
+      requireValue(path==='/v1/operations' && jobId===file.jobId &&
+        (draft ? revision===file.draftRevision : body?.operationId==='recognition.omissions.read') &&
+        Number.isSafeInteger(offset) && offset>=0 && offset<=list.length &&
+        Number.isSafeInteger(limit) && limit>0 && limit<=(draft?128:32),'Only bound Direct document reads are available');
+      const page=list.slice(offset,offset+limit),nextOffset=offset+limit<list.length?offset+limit:null;
+      const value=draft?{documentId:file.documentId,revision,receivedCount:0,totalCount:list.length,
+        targetLanguage:'ru',sourceLanguage:summary.sourceLanguage,cues:page,nextOffset}:
+        {jobId,omissionDetection:summary.omissionDetection,candidates:page,nextOffset};
+      return {jobId,revision:job.revision,value:structuredClone(value),error:null};
+    };
+  };
+}
+
+export function createGpuWitnessReader(settingsFile,previousSettingsFile) {
+  const read=gpuEvidence(settingsFile,previousSettingsFile,'witness');
+  return async (file,purpose,{startMs,endMs})=>{
+    const {gpuReceipt:pin,routeBinding:binding,asr,draft}=file;
+    requireValue(asr?.gpuReady && asr.gpu && pin?.draftId===file.draftId && uuid.test(binding?.requestId) &&
+      binding.jobId===draft.jobId && Number.isSafeInteger(startMs) && Number.isSafeInteger(endMs) && startMs>=0 && endMs>startMs,
+    'GPU evidence is outside the accepted draft');
+    const r=await read(binding.requestId,pin.sha256);
+    requireValue(r.version===2 && r.pass===4 && r.device==='cuda' && r.remaining===0 &&
+      r.identity?.batchId===binding.batchId && r.identity.planDigest===pin.planDigest &&
+      r.identity.leaseId===pin.leaseId && r.identity.ownerSessionId===pin.ownerSessionId &&
+      r.instanceId===binding.instanceId && r.jobId===draft.jobId && r.documentId===draft.documentId &&
+      r.draftRevision===draft.revision && r.purpose===purpose && r.requestId===binding.requestId &&
+      r.streamIndex===file.streamIndex && r.sourceRevision===file.sourceRevision && r.language===asr.language &&
+      JSON.stringify(r.selection)===JSON.stringify(asr.gpu) &&
+      [r.weightsSha256,r.adapterSha256].every(x=>typeof x==='string' && /^[a-f0-9]{64}$/.test(x)) &&
+      Array.isArray(r.chunks) && r.chunks.length>0 && r.chunks.length<=128,'GPU witness does not belong to this source');
+    let through=startMs,text='',speech=false,missing=false;
+    for(const chunk of r.chunks.toSorted((a,b)=>a.startMs-b.startMs)) {
+      const {startMs:from,endMs:to,samples,pcmSha256}=chunk;
+      requireValue(Number.isSafeInteger(from) && Number.isSafeInteger(to) && from>=0 && to>from &&
+        to<=asr.gpu.durationMs && to-from<=120000 && Number.isSafeInteger(samples) && samples>0 &&
+        Math.abs(samples-(to-from)*16)<=16 && typeof pcmSha256==='string' && /^[a-f0-9]{64}$/.test(pcmSha256),
+      'Invalid prepared GPU audio window');
+      if (to<=startMs || from>=endMs) continue;
+      const {alignment,words}=alignWitness(chunk,samples/16000);
+      if (alignment==='missing') missing=true;
+      let first=true;
+      for (const item of words) {
+        const a=from+Math.round(item.start*1000),b=from+Math.round(item.end*1000);
+        if(a<endMs && b>startMs)speech=true;
+        if(from<=through && (a+b)/2>=through && (a+b)/2<endMs){
+          text+=`${text && (first || !item.join) && asr.language!=='zh'?' ':''}${item.word}`;
+          first=false;
+        }
+      }
+      if(from<=through)through=Math.max(through,to);
+    }
+    return {speech,covered:through>=endMs,alignment:missing?'missing':text?'words':speech?'edge':'empty',
+      text:!missing && through>=endMs ? text:'',receiptSha256:pin.sha256,peakBytes:r.peakBytes};
+  };
+}
+
 export function createBrokerJournalReader(settingsFile, previousSettingsFile) {
   async function readJournal(path, batchId) {
     const broker = await json(path).catch(() => { throw Error('Broker journal settings unavailable'); });
@@ -285,16 +422,18 @@ export async function loadRuntime(nativeProjectDirectory, recoverOnly) {
     settingsFile: previousSettingsFile, desktopPointer: settings.desktopPointer,
     registryDir: settings.stateDirectory, withLock: store.withLock,
   });
-  const mainBroker = createWhisperBatchClient({ keyPath: settings.brokerKeyPath });
+  const runBatch = ({ deadlineMs, ...binding }) =>
+    createWhisperBatchClient({ keyPath: settings.brokerKeyPath, deadlineMs }).run(binding);
   const cpu = createCpuRoute({ connect: createOrdinaryConnection(settings.cpu), createClient: createLlplayerMcp,
     checkMedia: media.verifySource });
   const gpu = createGpuRoute({
     resolveLocalRoute: context => context.nativeRoute,
-    provision: provision.prepare, broker: { run: mainBroker.run, status: createBrokerStatus({
+    provision: provision.prepare, broker: { run: runBatch, status: createBrokerStatus({
       keyPath: settings.brokerKeyPath, whisperRoutes,
     }) },
     readBrokerJournal: createBrokerJournalReader(settings.brokerSettingsFile, previousSettingsFile),
     connectDraft: createGpuDraftConnector({ createClient: createLlplayerMcp,
+      readSnapshot:createDirectSnapshotReader(settings.brokerSettingsFile,previousSettingsFile),
       async connect(binding, signal) {
         if (previousProvision && typeof binding?.stateDirectory === 'string') {
           const current = await json(settings.brokerSettingsFile);
@@ -308,7 +447,13 @@ export async function loadRuntime(nativeProjectDirectory, recoverOnly) {
       },
     }),
   });
-  const controller = createBridgeController({ store, routes: { cpu, gpu }, ...media, readProbe: createProbeReader(settings.stateDirectory), publish: publishTranslation,
+  const controller = createBridgeController({ store, routes: { cpu, gpu }, ...media, witnessSettings:settings,
+    readGpuWitness:createGpuWitnessReader(settings.brokerSettingsFile,previousSettingsFile),
+    async runRecheck(args,options) {
+      const {recheckWindow}=await installed('skills','llplayer-subtitles/recheck-window.mjs');
+      return recheckWindow(args,options);
+    },
+    readProbe: createProbeReader(settings.stateDirectory), publish: publishTranslation,
     verifyExportReceipt, checkMissingOutput, saveSourceSrt: publishSourceSrt });
   // Startup cleanup of media claims left by a previous boot or a dead process.
   if (recoverOnly) await controller.recoverClaims(recoverOnly);

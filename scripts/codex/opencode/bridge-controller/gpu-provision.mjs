@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { validGpuChoice } from './witness-policy.mjs';
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const shaPattern = /^[a-f0-9]{64}$/i;
@@ -303,7 +304,10 @@ async function validateFiles(files, signal) {
       await fileSha(mediaPath, signal) === sourceRevision.toLowerCase(), 'The approved CUDA source has changed');
     paths.add(pathKey(mediaPath));
     requests.add(requestId);
-    validated.push({ mediaPath, streamIndex, ...(tagged ? { sourceLanguage } : {}), sourceRevision, requestId });
+    const {witnesses}=file;
+    need(witnesses===undefined || tagged && validGpuChoice(witnesses),'Invalid approved GPU witness');
+    validated.push({ mediaPath, streamIndex, ...(tagged ? { sourceLanguage } : {}), sourceRevision, requestId,
+      ...(witnesses && {witnesses}) });
   }
   return validated;
 }
@@ -609,13 +613,17 @@ export function createGpuProvision({
     return ready.binding;
   }
 
-  async function prepare({ batchId, targetLanguage, files, detectAsrOmissions, signal }) {
+  async function prepare({ batchId, targetLanguage, files, detectAsrOmissions, signal, purpose }) {
     signal?.throwIfAborted();
     need(uuid.test(batchId ?? '') && targetLanguage === 'ru', 'Expected a verified Russian CUDA batch intent');
     need(detectAsrOmissions === undefined || typeof detectAsrOmissions === 'boolean', 'detectAsrOmissions must be a boolean');
     // Schema 3 is the first plan that may omit a file language; schemas 1 and 2 stay valid for saved admissions.
-    const plan = { schema: 3, batchId, targetLanguage,
-      ...(detectAsrOmissions === undefined ? {} : { detectAsrOmissions }), files: await validateFiles(files, signal) };
+    const inputs=await validateFiles(files, signal);
+    const extra=inputs.filter(f=>f.witnesses);
+    if (extra.length) need(['test','final'].includes(purpose) &&
+      extra.every(f=>f.witnesses.coverage!=='omissions' || detectAsrOmissions===true),'Invalid GPU witness scope');
+    const plan = { schema: extra.length?4:3, batchId, targetLanguage, ...(extra.length && {purpose}),
+      ...(detectAsrOmissions === undefined ? {} : { detectAsrOmissions }), files:inputs };
     const bytes = Buffer.from(JSON.stringify(plan, null, 2) + '\n');
     need(bytes.length <= 32768, 'The CUDA batch plan exceeds the broker limit');
     await mkdir(registryDir, { recursive: true, mode: 0o700 });
@@ -623,6 +631,10 @@ export function createGpuProvision({
     return withLock('dedicated-gpu-worker', async () => {
       signal?.throwIfAborted();
       const settings = await loadSettings(settingsFile);
+      if (extra.some(f=>f.witnesses.required)) {
+        const hash=sha(await readBytes(join(settings.configDirectory,'LLPlayer.Witnesses.json'),65536));
+        need(extra.every(f=>f.witnesses.profileSha256===hash),'GPU witness profile changed');
+      }
       const profileDigest = await validateCudaProfile(settings.configDirectory);
       const planPath = join(settings.planDirectory, batchId + '.json');
       // An existing conflicting plan still fails before any host work. The immutable plan itself is

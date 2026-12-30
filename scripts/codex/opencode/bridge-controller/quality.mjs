@@ -122,12 +122,26 @@ function speechItems(file, enabled) {
   return items;
 }
 
+export function recheckTarget(file, enabled, input) {
+  need(input && Object.keys(input).every(k=>['id','cueId','reason','after','retry','prepared'].includes(k)) &&
+    (input.id===undefined)!==(input.cueId===undefined) && ['speech','words','term'].includes(input.reason),
+  'Recheck requires a reason and exactly one speech_check id or source cueId.');
+  if (input.id!==undefined) {
+    const item=speechItems(file,enabled).find(x=>x.issue==='speech_check' && x.id===input.id);
+    need(item && !file.review.decisions?.some(x=>x.id===item.id),'Use an open speech_check; it may already be resolved.');
+    return {scope:'speech_check',key:item.id,startMs:item.startMs,endMs:item.endMs};
+  }
+  const cue=file.draft.sourceCues.find(x=>x.cueId===input.cueId);
+  need(cue && file.review.seenCueIds?.includes(cue.cueId),'Read the original cue before asking for a candidate.');
+  return {scope:'cue',key:cue.cueId,startMs:milliseconds(cue.start),endMs:milliseconds(cue.end)};
+}
+
 // A bounded verbatim prefix lets the tool check the interval even for long timeline gaps.
 function wordQuote(proof) {
-  if (proof.wordTiming !== 'words') return;
+  if (proof.wordTiming !== 'words' || proof.role==='speech') return;
   let quote = '';
-  for (const {text} of proof.words) {
-    const next = quote ? quote+' '+text : text;
+  for (const {text,join} of proof.words) {
+    const next = `${quote}${quote && !join ? ' ' : ''}${text}`;
     if (next.length > 180) break;
     quote = next;
   }
@@ -139,7 +153,7 @@ export async function probeSpeech(file, enabled, probe, readProbe, purpose) {
   const item = speechItems(file,enabled).find(x=>x.issue==='speech_check' && x.id===id);
   need(item && receiptId && readProbe, 'Probe requires a known speech_check id and receiptId.');
   const {startMs,endMs} = item;
-  const proof = await readProbe(file,receiptId,startMs,endMs,purpose);
+  const proof = await readProbe(file,receiptId,startMs,endMs,purpose,{scope:'speech_check',key:id});
   const wordCount = proof.words.length;
   need(Number.isSafeInteger(wordOffset) && wordOffset>=0 && wordOffset<Math.max(1,wordCount), 'Invalid probe wordOffset.');
   const words = [];
@@ -151,6 +165,7 @@ export async function probeSpeech(file, enabled, probe, readProbe, purpose) {
   }
   const next = wordOffset + words.length;
   return {revision:file.review.revision,id,receiptId,startMs,endMs,maxChars:maxChars(startMs,endMs),
+    ...(proof.engine && {engine:proof.engine,model:proof.model,role:proof.role,device:'cpu',pass:proof.pass}),
     speech:proof.speech,wordTiming:proof.wordTiming,sourceQuote:wordQuote(proof),
     wordCount,wordOffset,words,nextWordOffset:next<wordCount ? next : null};
 }
@@ -218,7 +233,7 @@ function citedCue(review, decision) {
   return cue;
 }
 
-export async function resolveItems(file, enabled, decisions, readProbe, purpose) {
+export async function resolveItems(file, enabled, decisions, readProbe, purpose, readGpuWitness) {
   need(Array.isArray(decisions) && decisions.length >= 1 && decisions.length <= 8, 'Resolve 1–8 items per call.');
   const items = new Map(pending(file,enabled).issues.filter(row => row.id).map(row => [row.id,row]));
   const accepted = [];
@@ -256,11 +271,25 @@ export async function resolveItems(file, enabled, decisions, readProbe, purpose)
     let proof;
     if (item.receiptRequired || noSpeech || receiptId !== undefined) {
       need(receiptId && readProbe, 'A matching recheck-window receiptId is required.');
-      proof = await readProbe(file, receiptId, startMs, endMs, purpose);
+      proof = await readProbe(file, receiptId, startMs, endMs, purpose,{scope:'speech_check',key:id});
       need(typeof proof?.speech==='boolean', 'CPU receipt did not establish speech or silence.');
     }
     if (noSpeech === true) {
-      need(!cueId && !quote && sourceQuote === undefined && proof?.speech === false, 'Window contains speech or conflicts with the noSpeech decision.');
+      need(!cueId && !quote && sourceQuote === undefined && proof?.speech === false && proof.pass!==3,
+        'Window contains speech or conflicts with the noSpeech decision.');
+      if (file.gpuReceipt) {
+        const other=await readGpuWitness(file,purpose,{startMs,endMs});
+        need(other.speech===false && other.alignment!=='missing','Conflicting or incomplete prepared GPU evidence.');
+      }
+      for (const row of file.asrChecks ?? []) {
+        if (row.draftId!==file.draftId || row.pass!==3 || row.scope!=='speech_check' || row.key!==id ||
+          row.startMs!==startMs || row.endMs!==endMs) continue;
+        need(row.status!=='pending','Unresolved speech evidence. Check the recording or hold the draft.');
+        if (row.status!=='done' || row.alignment==='empty') continue;
+        const other=await readProbe(file,row.receiptId,startMs,endMs,purpose,
+          {scope:'speech_check',key:id,checkOverlapOnly:true});
+        need(other.speech===false,'Conflicting speech evidence. Check the recording or hold the draft.');
+      }
     } else {
       const cue = citedCue(file.review,decision);
       need(cue.end > startMs && cue.start < endMs, 'The cited cue must overlap the candidate.');
@@ -284,7 +313,8 @@ export async function resolveItems(file, enabled, decisions, readProbe, purpose)
         need(covered * 2 >= end - start, `Insufficient subtitle coverage at ${start}–${end} ms. Check timing and missing speech.`);
       }
     }
-    accepted.push({ id, cueId, quote, receiptId, noSpeech, sha256:proof?.sha256, ...(sourceQuote && {sourceQuote}) });
+    accepted.push({ id, cueId, quote, receiptId, noSpeech, sha256:proof?.sha256, ...(sourceQuote && {sourceQuote}),
+      ...(proof?.engine && {engine:proof.engine,pass:proof.pass,receiptSha256:proof.receiptSha256}) });
   }
   const previous = (file.review.decisions ?? []).filter(old=>!accepted.some(x=>x.id===old.id));
   file.review.decisions = [...previous, ...accepted];

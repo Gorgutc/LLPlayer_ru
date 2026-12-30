@@ -20,9 +20,11 @@ module_spec.loader.exec_module(installer)
 RECHECK = Path(".opencode/skills/llplayer-subtitles/recheck-window.mjs")
 SUBTITLE_SKILL = Path(".opencode/skills/llplayer-translate-subtitles/SKILL.md")
 SUBTITLE_COMMAND = Path(".opencode/commands/subtitles.md")
+PAIR_COMMAND = SUBTITLE_COMMAND.with_name("subtitles-whisper-cohere.md")
 SUBTITLE_ENTRYPOINTS = {
     SUBTITLE_SKILL: b"subtitle workflow\n",
     SUBTITLE_COMMAND: b"subtitle command\n",
+    PAIR_COMMAND: b"sequential pair\n",
 }
 
 
@@ -117,6 +119,28 @@ class InstallTests(unittest.TestCase):
         receipt = self.run_install()
         self.assertEqual((self.project / RECHECK).read_bytes(), b"recheck-window.mjs")
         self.assertIn(RECHECK.as_posix(), receipt["files"])
+
+    def test_installs_cpu_adapters_and_policy_without_models_or_local_bindings(self):
+        self.write(self.source / "bindings.json", b"private paths")
+        self.write(self.source / "model.safetensors", b"private weights")
+        receipt = self.run_install()
+        folder = self.project / installer.MODULE
+        for name in ("witness-policy.mjs", "witness-window.mjs", "witness-g0.json",
+                     "witness-cpu.py", "witness-tiny.mjs"):
+            self.assertTrue((folder / name).is_file(), name)
+        guide = ".opencode/skills/llplayer-batch-translation/references/asr-witnesses.md"
+        self.assertIn(guide, receipt["files"])
+        self.assertFalse((folder / "bindings.json").exists())
+        self.assertFalse((folder / "model.safetensors").exists())
+
+    def test_refuses_to_replace_a_conflicting_pair_command_before_any_write(self):
+        command = self.project / PAIR_COMMAND
+        self.write(command, b"custom")
+        with self.assertRaisesRegex(installer.InstallError, "already exists"):
+            self.run_install()
+        self.assertEqual(command.read_bytes(), b"custom")
+        self.assertFalse((self.project / SUBTITLE_COMMAND).exists())
+        self.assertFalse(self.backup.exists())
 
     def test_installs_skill_support_into_new_directories(self):
         tools = Path(".opencode/skills/llplayer-batch-translation/tools")

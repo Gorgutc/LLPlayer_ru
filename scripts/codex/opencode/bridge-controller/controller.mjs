@@ -5,7 +5,9 @@ import { dirname, isAbsolute, join, normalize, parse } from 'node:path';
 import { createTranslationPage, resolveTranslationPage } from './translation-pages.mjs';
 import { compileGlossary, editReview, mergeMicroCues, prepareReview, requireBoundedReviewText, requireLanguageReview, requireReleaseLimits, reviewPage, sourceFor, validateApprovedReview } from './review.mjs';
 import { finishReviewedSrt, publishReviewedSrt, verifyPublishedSrt } from './review-publication.mjs';
-import { preflight, probeSpeech, recordOmissions, recordTextPage, requireQuality, resolveItems, reviewCursor } from './quality.mjs';
+import { preflight, probeSpeech, recheckTarget, recordOmissions, recordTextPage, requireQuality, resolveItems, reviewCursor } from './quality.mjs';
+import { fileRoute, prepareWitnesses, witnessRequest } from './witness-policy.mjs';
+import { reviewWindow } from './witness-window.mjs';
 
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const sourceHash = /^[0-9a-f]{64}$/i;
@@ -119,6 +121,7 @@ function summary(workflow) {
       ? 'blocked' : file.status,
     ...(file.draftId ? { draftId: file.draftId, cueCount: file.draft.totalCount, nextOffset: file.nextOffset } : {}),
     ...(file.sourceSrt ? { sourceSrt: file.sourceSrt } : {}),
+    ...(file.asr && {asr:file.asr}),
     ...(file.omissionDetection ? { omissionDetection: file.omissionDetection } : {}),
     ...(file.review ? { reviewRevision: file.review.revision, reviewCueCount: file.review.cues.length } : {}),
     ...(file.review?.quality && file.status === 'completed' ? { quality: file.review.quality } : {}),
@@ -136,6 +139,7 @@ function summary(workflow) {
     else status = 'completed';
   }
   return { workflowId: workflow.workflowId, compute: workflow.compute, purpose: workflow.purpose ?? 'legacy', status, files,
+    ...(workflow.witnessPlan && {witnesses:workflow.witnessPlan.request,witnessProfile:workflow.witnessPlan.revision}),
     ...(typeof workflow.detectAsrOmissions === 'boolean' ? { detectAsrOmissions: workflow.detectAsrOmissions } : {}),
     ...(workflow.error ? { error: workflow.error } : {}) };
 }
@@ -144,6 +148,7 @@ export function createBridgeController({
   store, routes, inspectMedia, publish, verifySource, readFrame, readProbe, verifyExportReceipt, checkMissingOutput,
   publishReviewed = publishReviewedSrt, finishReviewed = finishReviewedSrt, verifyPublished = verifyPublishedSrt,
   saveSourceSrt = null,
+  witnessSettings = {}, runRecheck,readGpuWitness,
   identity = defaultIdentity,
 }) {
   let legacyMedia;
@@ -306,7 +311,9 @@ export function createBridgeController({
           if (!result.files[0]?.draft || result.files.length !== 1) return null;
           await acceptRecognition(holder, [file], result);
         } catch { return null; }
-        holder.routeState = { ...holder.routeState, phase: 'settled', terminalFiles: rows, startFailure: undefined };
+        holder.routeState = { ...holder.routeState, phase: 'settled', terminalFiles: rows, startFailure: undefined,
+          ...(holder.routeState.plan?.schema===4 && {terminalLeaseId:reconciled.settlement.leaseId,
+            submitOutcome:reconciled.settlement.submitOutcome}) };
         holder.error = undefined;
         holder.status = summary(holder).status;
         await write(holder);
@@ -421,6 +428,12 @@ export function createBridgeController({
     return result;
   }
 
+  async function conflictingStart(existing, requested) {
+    if (JSON.stringify(existing.witnessPlan?.request) === JSON.stringify(requested)) return;
+    return {...await verifiedStatus(existing,true), status:'blocked', error:{code:'witness_conflict',
+      message:'This original has a saved ASR policy. Find the existing workflow; do not restart recognition.'}};
+  }
+
   async function locate(mediaPath, sourceRevision) {
     requireValue(localAbsolutePath(mediaPath) && mediaPath.length < 1000, 'Use the absolute original media path');
     const path = keyPath(mediaPath);
@@ -448,8 +461,10 @@ export function createBridgeController({
 
   const version = workflow => createHash('sha256').update(JSON.stringify(workflow)).digest('hex');
 
-  async function control({ action, workflowId, mediaPath, expectedVersion, draftId }, context) {
+  async function control({ action, workflowId, mediaPath, expectedVersion, draftId, acceptDetectedLanguage }, context) {
     const sessionId = owningSession(context);
+    requireValue(acceptDetectedLanguage===undefined || (action==='resume' && workflowId && draftId),
+      'Accept a detected language only with resume and the exact draft');
     requireValue(['find','resume','pause','redo'].includes(action) &&
       (workflowId === undefined) !== (mediaPath === undefined), 'Use one workflowId or original mediaPath');
     if (mediaPath !== undefined) workflowId = await locate(mediaPath);
@@ -495,8 +510,20 @@ export function createBridgeController({
           workflow.routeState.batchId === workflowId, 'The saved GPU admission has another owner or batch');
       }
       let sourceSrtRetry = null;
+      if (acceptDetectedLanguage!==undefined) {
+        const file=findDraft(workflow,draftId);
+        requireValue(workflow.recognized && file.status==='needsReview' && file.asr?.blocked &&
+          !file.review && !file.accepted?.length && acceptDetectedLanguage===(file.asr.language ?? 'und'),
+        'Only the detected language of an untouched deferred draft can be accepted');
+        file.asr.acceptedLanguage=acceptDetectedLanguage;
+        file.asr.blocked=false;
+        file.status='awaitingTranslation';
+        delete file.error;
+        prepareFirstPage(workflow,file);
+      }
       if (action === 'redo') {
         const file = findDraft(workflow, draftId);
+        requireValue(!file.asr?.blocked, 'The saved source language does not match the accepted ASR policy');
         requireValue(workflow.recognized && draftBearing(file) &&
           ['awaitingTranslation','awaitingReview','needsReview','completed','noSpeech'].includes(file.status) &&
           (['completed','noSpeech'].includes(file.status) || !(file.publication?.exportStarted || file.review?.approvedRevision)),
@@ -507,6 +534,12 @@ export function createBridgeController({
         }
         const {history = [], ...previous} = file;
         file.history = [...history, previous];
+        if (file.asr) {
+          const {last,windows,gpuReady,gpuUsed,lateGpu,...asr}=file.asr;
+          file.asr={...asr,actual:'single'};
+          delete file.gpuReceipt;
+          delete file.asrChecks;
+        }
         Object.assign(file, {draftId: randomUUID(), nextOffset: 0, accepted: [], status: 'awaitingTranslation',
           review: undefined, publication: undefined, error: undefined});
         prepareFirstPage(workflow, file);
@@ -671,6 +704,17 @@ export function createBridgeController({
         ...(resultFile.routeBinding ? { routeBinding: resultFile.routeBinding } : {}),
         nextOffset: 0, accepted: [] });
       prepareFirstPage(workflow, file);
+      if (workflow.witnessPlan) {
+        file.asr = fileRoute(workflow.witnessPlan,file,true);
+        if (resultFile.gpuReceipt && file.asr.gpu) {
+          file.gpuReceipt={...resultFile.gpuReceipt,draftId:file.draftId};
+          file.asr.gpuReady=true;
+          file.asr.actual=file.asr.gpu.mode;
+        }
+        if (resultFile.gpuSkip) file.asr.gpuSkip=resultFile.gpuSkip;
+        if (file.asr.blocked) Object.assign(file,{status:'needsReview', error:{
+          code:file.asr.reason, message:'Check the detected source language; the accepted ASR policy cannot be applied.'}});
+      }
       return file;
     });
     for (const [index, file] of updates.entries()) Object.assign(candidates[index], file);
@@ -799,18 +843,23 @@ export function createBridgeController({
         mediaPaths.every(path => localAbsolutePath(path) && path.length < 1000) &&
         new Set(mediaPaths.map(keyPath)).size === mediaPaths.length,
       'Choose CPU or GPU, Russian, and one to eight distinct local absolute media paths');
+      const requested = witnessRequest(input.witnesses);
       const workflowId = makeWorkflowId(sessionId, compute, mediaPaths, purpose, detectAsrOmissions);
       return inWorkflow(workflowId, async ({ read, write }) => {
         const saved = await read();
         if (saved) {
           const existing = owned(saved, workflowId, context);
+          const conflict = await conflictingStart(existing,requested);
+          if (conflict) return conflict;
           // A blocked competitor is a lookup pointer, never an admission waiting for a vacant claim.
           const retry = !existing.controlEpoch && existing.compute === 'gpu' && !existing.recognized &&
             existing.routeState?.phase === 'admission_pending' && existing.routeState.startFailure?.leaseCreated === false;
           if (!retry) return verifiedStatus(existing);
           const adopted = await beginOrRestore(existing, read, write, { ...context, retryAcquire: true });
-          return verifiedStatus(adopted ?? existing);
+          if (adopted) return await conflictingStart(adopted,requested) ?? verifiedStatus(adopted);
+          return verifiedStatus(existing);
         }
+        const witnessPlan = await prepareWitnesses(requested, witnessSettings, context.signal,compute,input.witnesses?.scenario);
         const files = [];
         for (const mediaPath of mediaPaths) {
           try {
@@ -824,12 +873,23 @@ export function createBridgeController({
             files.push({ mediaPath, status: 'needsReview', error: reason(error, 'source_unavailable') });
           }
         }
+        if (witnessPlan) for (const file of files) {
+          if (file.status === 'recognizing') {
+            file.asr = fileRoute(witnessPlan,file);
+            if (!detectAsrOmissions && file.asr.gpu?.coverage==='omissions') {
+              requireValue(!file.asr.gpu.required,'The requested GPU witness requires omission checks.');
+              delete file.asr.gpu;
+              file.asr.gpuSkip='witness_omissions_disabled';
+            }
+          }
+        }
         const workflow = { workflowId, sessionId, compute, targetLanguage, purpose, detectAsrOmissions, files,
+          ...(witnessPlan && {witnessPlan}),
           status: 'recognizing', recognized: false, routeState: null, mediaClaimVersion: 1, tokenKey: randomBytes(32).toString('hex') };
         // Resolve every claim before persisting a new workflow. Start never changes the holder.
         try {
           const adopted = await claimMedia(workflow, files.filter(file => file.status === 'recognizing'), null, context);
-          if (adopted) return verifiedStatus(adopted);
+          if (adopted) return await conflictingStart(adopted,requested) ?? verifiedStatus(adopted);
           workflow.mediaClaimed = true;
         } catch (error) {
           if (error.code !== 'media_workflow_active') throw error;
@@ -846,7 +906,8 @@ export function createBridgeController({
 
     async status(input, context) {
       if (input.action !== undefined) return control(input, context);
-      requireValue(input.mediaPath === undefined && input.expectedVersion === undefined && input.draftId === undefined,
+      requireValue(input.mediaPath === undefined && input.expectedVersion === undefined && input.draftId === undefined &&
+        input.acceptDetectedLanguage===undefined,
         'Use an explicit status action for workflow control');
       const { workflowId } = input;
       return inWorkflow(workflowId, async ({ read, write }) => {
@@ -920,10 +981,12 @@ export function createBridgeController({
       }, context);
     },
 
-    async review({ workflowId, draftId, offset, through, textOffset, frameCueId, expectedRevision, frameCrop, preflight: check, decisions, probe }, context) {
+    async review({ workflowId, draftId, offset, through, textOffset, frameCueId, expectedRevision, frameCrop, preflight: check, decisions, probe, recheck }, context) {
       requireValue(idPattern.test(workflowId), 'A valid bridge workflow ID is required');
       requireValue(frameCrop === undefined || frameCueId !== undefined, 'A crop requires frameCueId');
       requireValue(decisions === undefined || check === true, 'Decisions require preflight:true');
+      requireValue(recheck === undefined || (check === true && offset === 0 && decisions === undefined && probe === undefined),
+        'Use recheck with preflight:true, offset:0 and no probe or decisions.');
       requireValue(probe === undefined || (check === true && offset === 0 && decisions === undefined),
         'Use probe with preflight:true, offset:0 and no decisions.');
       requireValue(through === undefined || (!check && frameCueId === undefined && expectedRevision !== undefined),
@@ -935,10 +998,17 @@ export function createBridgeController({
           const workflow = owned(await read(), workflowId, context);
           const file = findDraft(workflow, draftId);
           requireValue(file.review && expectedRevision === file.review.revision, 'The review revision changed');
+          if (recheck !== undefined) {
+            requireValue(workflow.witnessPlan && file.asr && !file.asr.blocked && runRecheck && readProbe &&
+              ['awaitingReview','needsReview'].includes(file.status),'CPU recheck unavailable for this draft');
+            const target = recheckTarget(file,workflow.detectAsrOmissions,recheck);
+            return reviewWindow({file,workflow,target,recheck,runRecheck,readProbe,readGpuWitness,signal:context.signal,
+              save:()=>write(workflow)});
+          }
           if (probe !== undefined) return probeSpeech(file, workflow.detectAsrOmissions, probe, readProbe, workflow.purpose);
           if (decisions !== undefined) {
             requireValue(['awaitingReview','needsReview'].includes(file.status), 'Draft is not open for review');
-            await resolveItems(file, workflow.detectAsrOmissions, decisions, readProbe, workflow.purpose);
+            await resolveItems(file, workflow.detectAsrOmissions, decisions, readProbe, workflow.purpose,readGpuWitness);
             await write(workflow);
           }
           return preflight(file, workflow.detectAsrOmissions, offset);

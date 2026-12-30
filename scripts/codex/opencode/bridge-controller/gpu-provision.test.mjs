@@ -136,6 +136,35 @@ async function fixture(testContext) {
 
 const prepare = (fixture, id = batchId) => fixture.provision().prepare({ batchId: id, targetLanguage: 'ru', files: fixture.files });
 
+test('schema 4: lost optional profile leaves the original digest for the worker and permits Whisper',async t=>{
+  const f=await fixture(t);
+  const witnesses={engine:'cohere-2',model:'cohere-transcribe-2.0',mode:'parallel',coverage:'full',required:false,
+    profileSha256:'c'.repeat(64),durationMs:7000};
+  const r=await f.provision().prepare({batchId,targetLanguage:'ru',purpose:'test',files:[{...f.files[0],witnesses}]});
+  assert.deepEqual(r.plan.files[0].witnesses,witnesses);
+  assert.equal(f.spawns.length,1);
+});
+
+test('schema 4: the approved file binds the witness and purpose; plan size checked before launch', async t=>{
+  const f=await fixture(t);
+  const profile='{"schema":1}';
+  await writeFile(join(f.configDirectory,'LLPlayer.Witnesses.json'),profile);
+  const witnesses={engine:'cohere-2',model:'cohere-transcribe-2.0',mode:'parallel',coverage:'full',required:true,
+    profileSha256:sha(profile),durationMs:7000};
+  const start=async item=>f.provision().prepare({batchId,targetLanguage:'ru',files:[{...f.files[0],witnesses:item}],
+    purpose:'test',detectAsrOmissions:true});
+  await assert.rejects(start({...witnesses,program:'arbitrary'}));
+  await assert.rejects(start({...witnesses,profileSha256:'d'.repeat(64)}));
+  await assert.rejects(start({...witnesses,mode:'parallel',coverage:'omissions'}));
+  assert.equal(f.spawns.length,0);
+  const r=await start(witnesses);
+  assert.equal(r.plan.schema,4);
+  assert.equal(r.plan.purpose,'test');
+  assert.deepEqual(r.plan.files[0].witnesses,witnesses);
+  assert.equal(r.planDigest,sha(JSON.stringify(r.plan)));
+  assert.equal(f.spawns.length,1);
+});
+
 async function pinRelocatedWorker(f) {
   const desktop = JSON.parse(await readFile(f.options.desktopPointer, 'utf8'));
   const receipt = JSON.parse(await readFile(desktop.receiptPath, 'utf8'));
